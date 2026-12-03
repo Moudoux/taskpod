@@ -69,6 +69,13 @@ let today = $(date +%A)        # shell output, run once when first used
 #   include "kde.task" if which plasmashell
 # Commands run with `sh -ec` by default, change it with:
 #   shell "bash -eo pipefail -c"
+# Guards outside any task (`if`, `unless` or `ask`, as in a task, see below)
+# apply to the whole file: checked on the machine being configured before
+# anything runs, diffs or is undone, and if one fails taskpod stops with
+# "Nothing to do" and the reason. Good for a file meant for one machine, so
+# running it on another (forgetting -H, say) changes nothing:
+#   if exists "/etc/arch-release"
+# --ignore-conditions skips them too.
 
 # A string after the name is the task's description, shown when it runs
 # (or `desc "..."` in the body).
