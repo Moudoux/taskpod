@@ -17,6 +17,12 @@
 //!
 //! Only the first change is recorded, so undo goes back to before taskpod,
 //! not to the previous run.
+//!
+//! The user's database also keeps a fingerprint of each file only root can
+//! read that taskpod wrote (or found up to date, reading it as root): its
+//! sha256 with what `stat` said about it then. A check without root can stat
+//! the file, and while the stat is the same (any write changes its ctime),
+//! the fingerprint says what's in it. Never for content with a secret in it.
 
 use super::target::{self, Current};
 use crate::vars::Ctx;
@@ -103,6 +109,19 @@ CREATE TABLE IF NOT EXISTS lines (
     text TEXT NOT NULL,
     replaced TEXT,
     PRIMARY KEY (path, key)
+);
+CREATE TABLE IF NOT EXISTS fingerprints (
+    path TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    -- What stat said right after taskpod wrote or read it; ctime nanoseconds.
+    size INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    gid INTEGER NOT NULL,
+    mtime INTEGER,
+    ctime INTEGER NOT NULL,
+    task TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    taskpod_version TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
     -- The setting's `get` command.
@@ -437,6 +456,99 @@ pub fn write_lines(ctx: &Ctx, task: &str, path: &Path, root: bool, lines: &Lines
             path.display()
         )
     })?;
+    Ok(())
+}
+
+/// A file's fingerprint: its content's sha256, and what stat said about it
+/// when taskpod knew that content.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fingerprint {
+    pub sha256: String,
+    pub size: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub mtime: Option<i64>,
+    pub ctime: i64,
+}
+
+impl Fingerprint {
+    /// For `content`, as `details` stat it; `None` without a change time,
+    /// which is what says the file is the same.
+    pub fn new(content: &[u8], details: &target::Details) -> Option<Self> {
+        Some(Self {
+            sha256: super::step::sha256_hex(content),
+            size: details.size,
+            uid: details.uid,
+            gid: details.gid,
+            mtime: details.mtime,
+            ctime: details.ctime?,
+        })
+    }
+
+    /// The sha256 of what's in the file now, if `details` (its stat now)
+    /// says it hasn't changed since.
+    pub fn content_now(&self, details: &target::Details) -> Option<&str> {
+        let same = !details.dir
+            && details.size == self.size
+            && details.uid == self.uid
+            && details.gid == self.gid
+            && details.mtime == self.mtime
+            && details.ctime == Some(self.ctime);
+        same.then_some(self.sha256.as_str())
+    }
+}
+
+/// The fingerprint of `path`, if the user's journal has one.
+pub fn read_fingerprint(ctx: &Ctx, task: &str, path: &Path) -> Result<Option<Fingerprint>> {
+    let found = with(ctx, task, false, false, false, |conn| {
+        Ok(conn
+            .query_row(
+                "SELECT sha256, size, uid, gid, mtime, ctime FROM fingerprints WHERE path = ?1",
+                [key(path)],
+                |r| {
+                    Ok(Fingerprint {
+                        sha256: r.get(0)?,
+                        size: r.get::<_, i64>(1)? as u64,
+                        uid: r.get(2)?,
+                        gid: r.get(3)?,
+                        mtime: r.get(4)?,
+                        ctime: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    })?;
+    Ok(found.flatten())
+}
+
+/// Keep `fingerprint` for `path` in the user's journal, replacing an older one.
+pub fn record_fingerprint(
+    ctx: &Ctx,
+    task: &str,
+    path: &Path,
+    fingerprint: &Fingerprint,
+) -> Result<()> {
+    with(ctx, task, false, false, true, |conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO fingerprints
+                 (path, sha256, size, uid, gid, mtime, ctime, task, recorded_at, taskpod_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                key(path),
+                fingerprint.sha256,
+                fingerprint.size as i64,
+                fingerprint.uid,
+                fingerprint.gid,
+                fingerprint.mtime,
+                fingerprint.ctime,
+                task,
+                now(),
+                TASKPOD_VERSION
+            ],
+        )?;
+        Ok(())
+    })
+    .with_context(|| format!("failed to record {}'s fingerprint", path.display()))?;
     Ok(())
 }
 

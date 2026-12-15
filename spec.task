@@ -233,7 +233,11 @@ task setup {
     #                      Running, it also reads and checks the file as root when
     #                      the user can't (in a directory only root can enter, like
     #                      /var/lib/x of mode 750); -d and -D never use sudo, so
-    #                      they say they can't read it rather than call it new
+    #                      they say they can't read it rather than call it new.
+    #                      Except one taskpod wrote (or found up to date) when
+    #                      others can't read it, and it holds no secret: taskpod
+    #                      keeps its sha256 and stat in the user's journal, and
+    #                      while its stat is the same, checks know what's in it
     #   new                taskpod created it: --undo deletes it (see Undo below)
     #   keep               --undo leaves it as it is
     #   template           fill in {{ }} in a `from` file, like inline content

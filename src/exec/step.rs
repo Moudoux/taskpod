@@ -685,8 +685,23 @@ impl<'r> TaskRun<'r> {
         };
         let mut differences = Vec::new();
         let stat = target::stat(ctx, &self.task.name, &path, as_root)?;
-        if existing.as_deref() != Some(&content) {
+        let root = file.sudo || owner.is_some();
+        // Only root can read it, in a check without root: taskpod's
+        // fingerprint of it says what's in it, while its stat is the same.
+        let fingerprinted = match &existing {
+            None if root && !missing && !as_root => self.fingerprinted(&path)?,
+            _ => None,
+        };
+        let same = match (&existing, &fingerprinted) {
+            (Some(old), _) => *old == content,
+            (None, Some(sha256)) => *sha256 == sha256_hex(&content),
+            (None, None) => false,
+        };
+        if !same {
             differences.push(match &existing {
+                None if fingerprinted.is_some() => {
+                    "content changed since taskpod wrote the file (--root shows how)".to_string()
+                }
                 None if stat.is_some() || !missing => "can't read the current file".to_string(),
                 None => "new file".to_string(),
                 Some(old) if file.raw => content_difference(old, &content, None),
@@ -705,6 +720,10 @@ impl<'r> TaskRun<'r> {
             differences.push(format!("owner {current} → {wanted}"));
         }
         if differences.is_empty() {
+            // Read as root just now, so it's known to be this content.
+            if self.mode() == Mode::Run && root {
+                self.keep_fingerprint(&path, &content, mode)?;
+            }
             self.current(depth, &format!("file {shown}"));
             return Ok(());
         }
@@ -734,9 +753,43 @@ impl<'r> TaskRun<'r> {
                     owner.as_deref(),
                     file.sudo,
                 )
-                .with_context(|| format!("failed to write {shown}"))
+                .with_context(|| format!("failed to write {shown}"))?;
+                if root {
+                    self.keep_fingerprint(&path, &content, mode)?;
+                }
+                Ok(())
             }
         }
+    }
+
+    /// The sha256 of what's in a file the user can't read, from taskpod's
+    /// fingerprint of it, if the file's stat is still what it was then.
+    fn fingerprinted(&self, path: &Path) -> Result<Option<String>> {
+        let ctx = &self.runner.file.ctx;
+        let Some(fingerprint) = journal::read_fingerprint(ctx, &self.task.name, path)? else {
+            return Ok(None);
+        };
+        let details = target::details(ctx, &self.task.name, path, false)?;
+        Ok(details.and_then(|d| fingerprint.content_now(&d).map(str::to_string)))
+    }
+
+    /// Keep a fingerprint of a file written as root with `content`, so checks
+    /// without root can tell it's unchanged: only if others can't read it (by
+    /// its mode), the user can stat it, and the content has no secret in it.
+    fn keep_fingerprint(&self, path: &Path, content: &[u8], mode: u32) -> Result<()> {
+        if mode & 0o004 != 0 || pull::has_secret(&String::from_utf8_lossy(content)) {
+            return Ok(());
+        }
+        let ctx = &self.runner.file.ctx;
+        let task = &self.task.name;
+        let details = target::details(ctx, task, path, false)?;
+        let Some(fingerprint) = details.and_then(|d| journal::Fingerprint::new(content, &d)) else {
+            return Ok(());
+        };
+        if journal::read_fingerprint(ctx, task, path)?.as_ref() == Some(&fingerprint) {
+            return Ok(());
+        }
+        journal::record_fingerprint(ctx, task, path, &fingerprint)
     }
 
     /// `directory "path" from "dir"`: a file step for each file in the

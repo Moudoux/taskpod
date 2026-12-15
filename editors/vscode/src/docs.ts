@@ -167,7 +167,7 @@ export const KEYWORDS: Record<string, KeywordDoc> = {
   sudo: {
     places: ["top", "body", "file", "line"],
     summary:
-      "Ask for sudo once before running, so parallel tasks never prompt at the same time. Commands that call `sudo` do this automatically. Implies `terminal`. On a `file` or `line`, reads and writes the file as root. Can also go before `task`, `subtask` or `template`.",
+      "Ask for sudo once before running, so parallel tasks never prompt at the same time. Commands that call `sudo` do this automatically. Implies `terminal`. On a `file` or `line`, reads and writes the file as root. Checks (`-d`, `-D`) never use sudo: a file only root can read is compared through the fingerprint taskpod kept when it wrote it, if it holds no secret and hasn't changed since. Can also go before `task`, `subtask` or `template`.",
     syntax: "sudo",
     snippet: "sudo",
   },

@@ -617,6 +617,82 @@ fn files_in_directories_only_root_can_enter_are_read_as_root() {
 
 #[cfg(unix)]
 #[test]
+fn checks_without_root_trust_fingerprints_of_unchanged_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (remote, home) = fake_remote(dir.path());
+    // Like root's 640 files in /etc/ufw: the user can stat them, not read
+    // them. The fake sudo lends read access to the files a command names.
+    let fake_sudo = |files: &[&str]| {
+        let paths: Vec<String> = files
+            .iter()
+            .map(|f| format!("'{}'", home.join(f).display()))
+            .collect();
+        let paths = paths.join(" ");
+        crate::test_util::write_script(
+            &dir.path().join("bin/sudo"),
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = -n ] && shift\nlent=\nfor f in {paths}; do case \"$*\" in *\"$f\"*) [ -e \"$f\" ] && chmod u+r \"$f\" && lent=\"$lent $f\";; esac; done\n\"$@\"\ns=$?\nfor f in $lent; do chmod u-r \"$f\"; done\nexit $s\n"
+            ),
+        );
+    };
+    fake_sudo(&["rules", "secret"]);
+    crate::ui::add_redactions([&"fingerprint-secret-1".to_string()]);
+    let source = |rules: &str| {
+        format!(
+            "task t {{\n file \"~/rules\" sudo mode 200 \"{rules}\\n\"\n file \"~/secret\" sudo mode 200 \"fingerprint-secret-1\\n\"\n}}\n"
+        )
+    };
+    let mut diff = options(1);
+    diff.mode = Mode::Diff;
+
+    // Written before taskpod kept fingerprints: a check can't tell.
+    std::fs::write(home.join("rules"), "allow\n").unwrap();
+    let mut perms = std::fs::metadata(home.join("rules")).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o200);
+    std::fs::set_permissions(home.join("rules"), perms).unwrap();
+    let (_, labels) = remote_labels(&source("allow"), dir.path(), &remote, &diff);
+    assert!(
+        labels[0].ends_with("· can't read the current file"),
+        "{labels:?}"
+    );
+
+    // A run reads it as root, finds it up to date, and keeps its fingerprint;
+    // it writes the other file, but no fingerprint of a secret.
+    let (outcome, labels) = remote_labels(&source("allow"), dir.path(), &remote, &options(1));
+    assert_eq!(outcome, Outcome::Ran, "{labels:?}");
+    let (outcome, labels) = remote_labels(&source("allow"), dir.path(), &remote, &diff);
+    assert_eq!(outcome, Outcome::Ran, "{labels:?}");
+    assert!(labels[0].ends_with("rules"), "{labels:?}");
+    assert!(
+        labels[1].ends_with("· can't read the current file"),
+        "{labels:?}"
+    );
+
+    // Other content in the step: the file is what taskpod wrote, so it differs.
+    let (_, labels) = remote_labels(&source("deny"), dir.path(), &remote, &diff);
+    assert!(
+        labels[0].ends_with("· content changed since taskpod wrote the file (--root shows how)"),
+        "{labels:?}"
+    );
+    // Written by taskpod: its fingerprint is the new content's.
+    let (outcome, _) = remote_labels(&source("deny"), dir.path(), &remote, &options(1));
+    assert_eq!(outcome, Outcome::Ran);
+    let (_, labels) = remote_labels(&source("deny"), dir.path(), &remote, &diff);
+    assert!(labels[0].ends_with("rules"), "{labels:?}");
+
+    // Changed since, by something else: the fingerprint no longer counts,
+    // even with the same content back.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(home.join("rules"), "deny\n").unwrap();
+    let (_, labels) = remote_labels(&source("deny"), dir.path(), &remote, &diff);
+    assert!(
+        labels[0].ends_with("· can't read the current file"),
+        "{labels:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn root_journal_needs_root_and_undo_puts_times_back() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let dir = tempfile::tempdir().unwrap();
