@@ -2,9 +2,9 @@
 
 ## Status (2026-11-14)
 
-Built, **uncommitted** in taskpod and arch-config, version still 0.8.1. fmt,
+Built, **uncommitted** in taskpod and system-config, version still 0.8.1. fmt,
 clippy, cargo test (63), bun test (22) and `bun run check` pass. A diff of
-arch-config's `main.task` on this machine shows nothing to change (apart from
+system-config's `main.task` on this machine shows nothing to change (apart from
 pending package updates).
 
 ## What was built
@@ -38,7 +38,7 @@ pending package updates).
 Decisions: plain prefixes rather than regexes for `before`/`after` (no new
 dependency); a missing file without `base` is an error.
 
-## arch-config
+## system-config
 
 - opensnitch: one `directory` step instead of 34 template calls, and a
   `let recolor` shared by the tray icon fix and its pacman hook.

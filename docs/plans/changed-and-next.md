@@ -20,7 +20,7 @@ VS Code extension built from this working tree.
 - spec.task, docs.ts, index.ts, the TextMate grammar and Task.xml know it.
 - fmt, clippy, cargo test (65), bun test (24), bun run check pass.
 
-### arch-config
+### system-config
 
 - `pi/main.task`: new `compose <dir> [up flags]` template (`changed`, `docker
   compose up -d`, undo `down`) replaces all nine `<stack>-up` subtasks; showport

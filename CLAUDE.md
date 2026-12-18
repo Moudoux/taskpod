@@ -3,7 +3,7 @@
 A declarative task runner written in Rust. Task files (`.task`) declare tasks
 with dependencies; tasks run in parallel, and `if`/`unless` checks make them
 idempotent. Its main use is setting up an Arch system from
-[arch-config](https://github.com/Moudoux/arch-config)'s `main.task`.
+[system-config](https://github.com/Moudoux/system-config)'s `main.task`.
 
 [spec.task](spec.task) is the language reference, keep it in sync with the parser.
 
