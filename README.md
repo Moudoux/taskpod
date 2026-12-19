@@ -171,6 +171,11 @@ parent, and inside a task the steps run last first.
   files it created from a `base`), so undo takes out only those, puts back a
   replaced line, and asks about a line changed since. A line with no record
   is reported and left, unless the step says `new`; `keep` leaves it.
+- **Dropped files**: the journal also keeps which files each task wrote, so one
+  taken out of the task file (or out of a `directory`'s source, or with another
+  version in its path) is undone on the task's next run, without a step to
+  remove it. Only if taskpod wrote it, it hasn't changed since, and no task
+  still writes it; `keep` leaves it. Undo a whole task before deleting it.
 - **Checks**: an `if` still says where a task applies; an `unless` says when
   there's something to undo, since its check passes when the task is done.
 

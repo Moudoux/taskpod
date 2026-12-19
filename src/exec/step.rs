@@ -1,6 +1,7 @@
 //! Running the steps of one task.
 
 mod adopt;
+mod dropped;
 
 use super::journal::{self, Entry, Owed, Previous};
 use super::target::{self, Current, DirState, describe};
@@ -81,6 +82,12 @@ pub(crate) struct TaskRun<'r> {
     /// How many of the blocks running now say `terminal` or `sudo`: their
     /// commands get the terminal when they ask for it.
     terminal: usize,
+    /// How many of the blocks running now say `keep`: undo leaves their files.
+    keeping: usize,
+    /// The files and directories the steps had so far, for the journal.
+    written: Vec<journal::Written>,
+    /// Paths the journal no longer has to know as this task's.
+    unwritten: Vec<PathBuf>,
 }
 
 impl<'r> TaskRun<'r> {
@@ -96,6 +103,9 @@ impl<'r> TaskRun<'r> {
             owed: false,
             subtasks_owed: false,
             terminal: 0,
+            keeping: 0,
+            written: Vec::new(),
+            unwritten: Vec::new(),
             line: None,
             lines: Vec::new(),
             report: TaskReport::default(),
@@ -136,6 +146,9 @@ impl<'r> TaskRun<'r> {
             self.settle(&outcome)?;
             Ok(outcome)
         });
+        // After a failure too: what was written before it is the task's.
+        let saved = self.save_written();
+        let result = result.and_then(|outcome| saved.map(|()| outcome));
         self.remove_tmp(&tmp, result)
     }
 
@@ -238,7 +251,10 @@ impl<'r> TaskRun<'r> {
                 file.ctx.secrets.get(&name).map_err(|e| anyhow!(e))?;
             }
         }
-        self.block(&task.body, &scope, 0)?;
+        self.enter(&task.body, &scope, 0, |this, block, scope, depth| {
+            this.undo_dropped()?;
+            this.block_steps(block, scope, depth)
+        })?;
         Ok(if self.changed {
             Outcome::Ran
         } else {
@@ -387,8 +403,10 @@ impl<'r> TaskRun<'r> {
         }
         let terminal = block.sudo || block.terminal;
         self.terminal += usize::from(terminal);
+        self.keeping += usize::from(block.keep);
         let result = steps(self, block, scope, depth);
         self.terminal -= usize::from(terminal);
+        self.keeping -= usize::from(block.keep);
         result
     }
 
@@ -817,6 +835,7 @@ impl<'r> TaskRun<'r> {
             if self.mode() == Mode::Run && root {
                 self.keep_fingerprint(&path, &content, mode)?;
             }
+            self.wrote(file, &path, root, Some(&content));
             self.current(depth, &format!("file {shown}"));
             return Ok(());
         }
@@ -848,6 +867,7 @@ impl<'r> TaskRun<'r> {
                     file.sudo,
                 )
                 .with_context(|| format!("failed to write {shown}"))?;
+                self.wrote(file, &path, root, Some(&content));
                 if root {
                     self.keep_fingerprint(&path, &content, mode)?;
                 }
@@ -888,7 +908,8 @@ impl<'r> TaskRun<'r> {
 
     /// `directory "path" from "dir"`: a file step for each file in the
     /// source directory, at the same place under the step's path. Files on
-    /// the system that the source doesn't have are left alone.
+    /// the system that the source doesn't have are left alone, except ones
+    /// it used to have (see [`dropped`]).
     fn dir(&mut self, file: &FileStep, scope: &Scope, depth: usize) -> Result<()> {
         if let FileSource::Empty = file.source {
             return self.make_dir(file, scope, depth);
@@ -964,6 +985,7 @@ impl<'r> TaskRun<'r> {
             }
         }
         if differences.is_empty() {
+            self.wrote(file, &path, root, None);
             self.current(depth, &label);
             return Ok(());
         }
@@ -986,7 +1008,9 @@ impl<'r> TaskRun<'r> {
             journal::record(ctx, &task, &path, root, previous)?;
         }
         target::make_dir(ctx, &task, &path, mode, owner.as_deref(), file.sudo)
-            .with_context(|| format!("failed to make {}", path.display()))
+            .with_context(|| format!("failed to make {}", path.display()))?;
+        self.wrote(file, &path, root, None);
+        Ok(())
     }
 
     /// Undo a `directory` without `from`: remove it if taskpod created it and
@@ -1131,40 +1155,6 @@ impl<'r> TaskRun<'r> {
         }
     }
 
-    /// The paths `file` and `line` steps in `block` write, as far as they
-    /// can be worked out without running anything.
-    fn written_paths(&self, block: &Block, scope: &Scope, out: &mut HashSet<PathBuf>) {
-        for step in &block.steps {
-            match step {
-                Step::File(file) if !file.dir => {
-                    if let Ok(path) = scope.expand(&file.path) {
-                        out.insert(self.target(&path));
-                    }
-                }
-                Step::Line(line) => {
-                    if let Ok(path) = scope.expand(&line.path) {
-                        out.insert(self.target(&path));
-                    }
-                }
-                Step::Block(inner) => {
-                    self.written_paths(inner, scope, out);
-                    if let Some(other) = &inner.otherwise {
-                        self.written_paths(other, scope, out);
-                    }
-                }
-                Step::Call { template, args } => {
-                    let Ok(call) = Call::new(&self.runner.file.templates[template], args, scope)
-                    else {
-                        continue;
-                    };
-                    let call_scope = scope.child(&call.args);
-                    self.written_paths(&call.template.body, &call_scope.child(&call.vars), out);
-                }
-                _ => {}
-            }
-        }
-    }
-
     /// `--pull` for a directory: files on the system that the source
     /// directory doesn't have are copied into it.
     fn pull_new_files(
@@ -1179,13 +1169,13 @@ impl<'r> TaskRun<'r> {
         let task = self.task.name.clone();
         let dir = self.target(&scope.expand(&file.path)?);
         // Files other steps of the task write, like one written inline from
-        // secrets, aren't the directory's to pull.
+        // secrets, aren't the directory's to pull. Nor are ones the source had
+        // before: the next run takes them out.
         let mut written = HashSet::new();
-        self.written_paths(
-            &self.task.body,
-            &self.runner.root_scope().child(&self.task.vars),
-            &mut written,
-        );
+        self.task_paths(self.task, false, &mut written);
+        let file_path = &self.runner.file.path;
+        let had = journal::read_written(ctx, file_path, &task)?;
+        written.extend(had.into_iter().map(|w| w.path));
         let as_root = self.reads_as_root() && file.sudo;
         // The source's own directories: the top, and every one on the way
         // to one of its files.
@@ -1656,6 +1646,8 @@ impl<'r> TaskRun<'r> {
             return Ok(Outcome::Skipped(reason));
         }
         self.undo_block(&task.body, scope, 0)?;
+        self.undo_dropped()?;
+        self.forget_task_files()?;
         Ok(if self.changed {
             Outcome::Ran
         } else {
@@ -2153,8 +2145,16 @@ impl<'r> TaskRun<'r> {
         }
         let previous = previous
             .ok_or_else(|| anyhow!("can't read the undo journal's entry for {}", path.display()))?;
+        self.put_back(path, previous, root, file.sudo)?;
+        forget(self.runner)
+    }
+
+    /// Make a file what the journal says it was before taskpod.
+    fn put_back(&self, path: &Path, previous: Previous, root: bool, sudo: bool) -> Result<()> {
+        let ctx = &self.runner.file.ctx;
+        let task = &self.task.name;
         match previous {
-            Previous::Missing => target::remove(ctx, &task, path, root),
+            Previous::Missing => target::remove(ctx, task, path, root),
             Previous::File {
                 content,
                 mode,
@@ -2162,21 +2162,20 @@ impl<'r> TaskRun<'r> {
                 mtime,
             } => target::write(
                 ctx,
-                &task,
+                task,
                 path,
                 &content,
                 mode,
                 root.then_some(owner.as_str()),
-                file.sudo,
+                sudo,
             )
             .and_then(|()| match mtime {
                 // Put back when it was last changed too, as it was before taskpod.
-                Some(mtime) => target::set_mtime(ctx, &task, path, mtime, root),
+                Some(mtime) => target::set_mtime(ctx, task, path, mtime, root),
                 None => Ok(()),
             }),
         }
-        .with_context(|| format!("failed to undo {}", path.display()))?;
-        forget(self.runner)
+        .with_context(|| format!("failed to undo {}", path.display()))
     }
 
     /// `--pull` for one file step: what would change in the task files, and

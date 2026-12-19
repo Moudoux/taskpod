@@ -657,6 +657,8 @@ pub enum Compare {
     Contains,
     /// `has-line`: one of its lines is the value, ignoring spaces at either end.
     HasLine,
+    /// `has-words`: every word of the value is one of its words.
+    HasWords,
 }
 
 impl Compare {
@@ -667,6 +669,9 @@ impl Compare {
             Compare::NotEquals => output.trim() != value,
             Compare::Contains => output.contains(value),
             Compare::HasLine => output.lines().any(|line| line.trim() == value),
+            Compare::HasWords => value
+                .split_whitespace()
+                .all(|word| output.split_whitespace().any(|w| w == word)),
         }
     }
 }

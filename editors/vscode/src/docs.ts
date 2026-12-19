@@ -104,7 +104,7 @@ export const KEYWORDS: Record<string, KeywordDoc> = {
   if: {
     places: ["top", "body"],
     summary:
-      "Run only if the check passes: a shell command that succeeds, or a built-in check (`exists \"path\"`, `which name`, `$(command) == \"value\"`, also `!=`, `contains` and `has-line`). In a task, it applies to the task; ending the line with `{` makes a block, so it only applies to the steps inside.",
+      "Run only if the check passes: a shell command that succeeds, or a built-in check (`exists \"path\"`, `which name`, `$(command) == \"value\"`, also `!=`, `contains`, `has-line` and `has-words`). In a task, it applies to the task; ending the line with `{` makes a block, so it only applies to the steps inside.",
     syntax: 'if lsusb | grep Logitech\n\nunless exists "~/.oh-my-zsh" {\n    run ...\n}\n\nif $(yay -Qua) != ""',
     snippet: "if ${1:check}",
   },
@@ -213,6 +213,12 @@ export const KEYWORDS: Record<string, KeywordDoc> = {
     summary: "In a check: one of the lines the command prints is the text, ignoring spaces at either end. See `if`.",
     syntax: '$(flatpak remotes --user --columns=name) has-line "flathub"',
   },
+  "has-words": {
+    places: [],
+    summary:
+      "In a check: every word of the text is one of the words the command prints, in any order. Whole words only: `docker` isn't one of `docker-users`. See `if`.",
+    syntax: '$(id -nG) has-words "docker"',
+  },
   wait: {
     places: ["body"],
     summary:
@@ -283,7 +289,7 @@ export const KEYWORDS: Record<string, KeywordDoc> = {
   directory: {
     places: ["body"],
     summary:
-      "Copies every file in a `from` directory (subdirectories included) to the same place under the path, each like its own `file` step with the same options: written only when it differs, pulled back with `--pull`, undone with `--undo`. Files on the system that the directory doesn't have are left alone, and `--pull` copies them into it: only from directories the source has too, and not ones another step of the task writes. Without `from`, only the directory itself: made if it's missing, with `mode` (default 755) and `owner`; undo deletes one taskpod made once it's empty.",
+      "Copies every file in a `from` directory (subdirectories included) to the same place under the path, each like its own `file` step with the same options: written only when it differs, pulled back with `--pull`, undone with `--undo`. Files on the system that the directory doesn't have are left alone, except ones it had when taskpod last ran, which are undone; `--pull` copies the others into it: only from directories the source has too, and not ones another step of the task writes. Without `from`, only the directory itself: made if it's missing, with `mode` (default 755) and `owner`; undo deletes one taskpod made once it's empty.",
     syntax: 'directory "/etc/opensnitchd/rules" sudo new from "files/etc/opensnitchd/rules"\ndirectory "/var/lib/app" sudo keep mode 750 owner app:app',
     snippet: 'directory "${1:path}" from "${2:files/path}"',
   },

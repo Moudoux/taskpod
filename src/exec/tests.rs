@@ -713,12 +713,15 @@ fn root_journal_needs_root_and_undo_puts_times_back() {
     let (outcome, _) = remote_labels(source, dir.path(), &remote, &options(1));
     assert_eq!(outcome, Outcome::Ran);
     assert_eq!(read(&home, "conf.txt"), "new\n");
-    // Only the database, which only root can read.
-    let names: Vec<String> = std::fs::read_dir(db.parent().unwrap())
+    // Only the databases, and what was in the file is in the one only root can read.
+    let mut names: Vec<String> = std::fs::read_dir(db.parent().unwrap())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names, ["root.db"]);
+    names.sort();
+    assert_eq!(names, ["root.db", "user.db"]);
+    let user = std::fs::read(db.with_file_name("user.db")).unwrap();
+    assert!(!user.windows(4).any(|w| w == b"old\n"));
     let mode = std::fs::metadata(&db).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o000);
 
@@ -2731,6 +2734,12 @@ fn builtin_checks() {
             if $(printf 'a\n  b  \nc') has-line "b" {
                 run echo has-line >> out
             }
+            if $(printf 'a docker\nc') has-words "c docker" {
+                run echo has-words >> out
+            }
+            if $(echo docker-users a) has-words "a docker" {
+                run echo part-of-a-word >> out
+            }
             if $(echo hello world) contains "lo wo" {
                 run echo contains >> out
             }
@@ -2758,7 +2767,7 @@ fn builtin_checks() {
     assert_eq!(outcomes["checks"], Outcome::Ran, "{outcomes:?}");
     assert_eq!(
         read(dir.path(), "out"),
-        "exists\nmissing\ntool\nsh\nnot-executable\nhas-line\ncontains\nequals\n\
+        "exists\nmissing\ntool\nsh\nnot-executable\nhas-line\nhas-words\ncontains\nequals\n\
          failed-is-empty\nfailed-prints\nnot-empty\nparens\n"
     );
 }
@@ -3163,4 +3172,167 @@ fn subtasks_run_after_a_failed_run() {
     let outcomes = run(source, dir.path(), &options(1), &[]);
     assert!(matches!(&outcomes["restart"], Outcome::Skipped(_)));
     assert_eq!(read(dir.path(), "log"), "restart\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn files_gone_from_the_task_file_are_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("conf.d");
+    std::fs::create_dir_all(dir.path().join("rules")).unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(dir.path().join("rules").join(name), name).unwrap();
+    }
+    std::fs::create_dir(&conf).unwrap();
+    std::fs::write(conf.join("mine"), "mine").unwrap();
+    std::fs::write(dir.path().join("there"), "before\n").unwrap();
+    std::fs::write(dir.path().join("same"), "same\n").unwrap();
+    let before = r#"
+        template versioned(v) {
+            file "app-{{ v }}.tar" "{{ v }}"
+        }
+        task t {
+            directory "conf.d" from "rules"
+            file "there" "after\n"
+            file "same" "same\n"
+            file "dropped" "x\n"
+            file "kept" keep "x\n"
+            file "edited" "x\n"
+            file "moved" "x\n"
+            directory "made"
+            directory "used"
+            versioned 1
+            changed run echo changed >> log
+        }
+    "#;
+    let after = r#"
+        template versioned(v) {
+            file "app-{{ v }}.tar" "{{ v }}"
+        }
+        task t {
+            directory "conf.d" from "rules"
+            if false {
+                versioned 2
+            }
+            changed run echo changed >> log
+        }
+        task other {
+            if false {
+                file "moved" "x\n"
+            }
+        }
+    "#;
+    let outcomes = run(before, dir.path(), &options(1), &["t"]);
+    assert_eq!(outcomes["t"], Outcome::Ran, "{outcomes:?}");
+    let outcomes = run(before, dir.path(), &options(1), &["t"]);
+    assert_eq!(outcomes["t"], Outcome::UpToDate, "{outcomes:?}");
+    assert_eq!(read(dir.path(), "log"), "changed\n");
+
+    std::fs::remove_file(dir.path().join("rules/b")).unwrap();
+    std::fs::write(dir.path().join("edited"), "by hand\n").unwrap();
+    std::fs::write(dir.path().join("used/data"), "data\n").unwrap();
+    let mut diff = options(1);
+    diff.mode = Mode::Diff;
+    let outcomes = run(after, dir.path(), &diff, &["t"]);
+    assert_eq!(outcomes["t"], Outcome::Ran, "{outcomes:?}");
+    assert!(conf.join("b").exists(), "a diff changes nothing");
+    assert!(dir.path().join("dropped").exists());
+
+    let outcomes = run(after, dir.path(), &options(1), &["t"]);
+    assert_eq!(outcomes["t"], Outcome::Ran, "{outcomes:?}");
+    for gone in ["conf.d/b", "dropped", "made", "app-1.tar"] {
+        assert!(!dir.path().join(gone).exists(), "{gone}");
+    }
+    assert_eq!(read(dir.path(), "there"), "before\n");
+    // Not taskpod's, kept, edited since, another task's, or with data in it.
+    for (name, text) in [
+        ("conf.d/a", "a"),
+        ("conf.d/mine", "mine"),
+        ("same", "same\n"),
+        ("kept", "x\n"),
+        ("edited", "by hand\n"),
+        ("moved", "x\n"),
+        ("used/data", "data\n"),
+    ] {
+        assert_eq!(read(dir.path(), name), text, "{name}");
+    }
+    assert_eq!(read(dir.path(), "log"), "changed\nchanged\n");
+    let outcomes = run(after, dir.path(), &options(1), &["t"]);
+    assert_eq!(outcomes["t"], Outcome::UpToDate, "{outcomes:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn files_stay_when_a_path_is_unclear() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = "task t {\n file \"old\" \"x\"\n}\n";
+    run(before, dir.path(), &options(1), &[]);
+    // `name` isn't used before `late` runs, and isn't worked out early for this.
+    let unclear = r#"
+        let name = $(echo ran >> count; cat name 2>/dev/null || true)
+        task t {
+            run true
+        }
+        task late needs t {
+            run echo old > name
+            file "{{ name }}" "x"
+        }
+    "#;
+    let outcomes = run(unclear, dir.path(), &options(1), &[]);
+    assert!(outcomes.values().all(Outcome::ok), "{outcomes:?}");
+    assert_eq!(read(dir.path(), "old"), "x");
+    assert_eq!(read(dir.path(), "count"), "ran\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_takes_dropped_files_too_and_pull_leaves_them_out() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("rules")).unwrap();
+    std::fs::write(dir.path().join("rules/a"), "a").unwrap();
+    std::fs::write(dir.path().join("rules/b"), "b").unwrap();
+    let source = "task t {\n directory \"out\" from \"rules\"\n}\n";
+    run(source, dir.path(), &options(1), &[]);
+    std::fs::remove_file(dir.path().join("rules/b")).unwrap();
+
+    let mut pull = options(1);
+    pull.pull = true;
+    pull.yes = true;
+    let outcomes = run(source, dir.path(), &pull, &[]);
+    assert_eq!(outcomes["t"], Outcome::UpToDate, "{outcomes:?}");
+
+    let outcomes = undo(source, dir.path(), Mode::Run, &[]);
+    assert_eq!(outcomes["t"], Outcome::Ran, "{outcomes:?}");
+    assert!(!dir.path().join("out/a").exists());
+    assert!(!dir.path().join("out/b").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn dropped_root_files_are_undone_as_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let (remote, home) = fake_remote(dir.path());
+    crate::test_util::write_script(
+        &dir.path().join("bin/sudo"),
+        "#!/bin/sh\n[ \"$1\" = -n ] && shift\necho \"$*\" >> \"$HOME/sudo.log\"\nexec \"$@\"\n",
+    );
+    let before = "task t {\n file \"~/etc/old.conf\" sudo \"x\\n\"\n}\n";
+    let after = "task t {\n run true\n}\n";
+    run_remote(before, dir.path(), &remote, &options(1));
+    assert_eq!(read(&home, "etc/old.conf"), "x\n");
+    let mut diff = options(1);
+    diff.mode = Mode::Diff;
+    std::fs::remove_file(home.join("sudo.log")).unwrap();
+    let (_, labels) = remote_labels(after, dir.path(), &remote, &diff);
+    assert!(
+        labels[0].contains("etc/old.conf · no longer in the task file"),
+        "{labels:?}"
+    );
+    assert_eq!(read(&home, "sudo.log"), "", "a check never uses sudo");
+    let (_, labels) = remote_labels(after, dir.path(), &remote, &options(1));
+    assert!(
+        labels[0].ends_with("delete it, taskpod created it"),
+        "{labels:?}"
+    );
+    assert!(!home.join("etc/old.conf").exists());
 }

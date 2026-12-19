@@ -264,6 +264,7 @@ test("highlights built-in checks and waits", async () => {
     if $(docker context show) == "rootless" {
     }
     unless $(x) has-line 'y'
+    if $(id -nG) has-words "docker"
     if $(cmd) args
     wait "Insert the key" timeout 30 until $(fido2-token -L) != ""
     wait until exists "/run/a"
@@ -276,6 +277,7 @@ test("highlights built-in checks and waits", async () => {
   expect(scopeOf(tokens, "==")).toContain("keyword.operator.comparison");
   expect(scopeOf(tokens, "rootless")).toContain("string.quoted");
   expect(scopeOf(tokens, "has-line")).toContain("keyword.operator.comparison");
+  expect(scopeOf(tokens, "has-words")).toContain("keyword.operator.comparison");
   expect(scopeOf(tokens, "wait")).toContain("support.type.step");
   expect(scopeOf(tokens, "Insert the key")).toContain("string.quoted");
   expect(scopeOf(tokens, "timeout")).toContain("entity.other.attribute-name");

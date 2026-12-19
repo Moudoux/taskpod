@@ -109,7 +109,9 @@ task hello {
     #                          prints on stderr is dropped, so a failing command
     #                          prints "". Also != "value", contains "text", and
     #                          has-line "text": one of its lines is the text,
-    #                          ignoring spaces at either end
+    #                          ignoring spaces at either end; has-words "a b":
+    #                          every word of the text is one of its words, in
+    #                          any order (`docker` isn't a word of `docker-x`)
     # Anything else is shell, like `exists x` without quotes or `$(cmd) args`.
     if test -d /tmp
     unless exists "/tmp/taskpod-never-exists"
@@ -262,7 +264,8 @@ task setup {
     file "/tmp/taskpod-example/windows.txt" encoding utf-16le "for notepad\n"
     # `directory` copies every file in a `from` directory (subdirectories
     # included), each like its own file step with the same options. Files
-    # there that the directory doesn't have are left alone, and --pull
+    # there that the directory doesn't have are left alone, except ones it
+    # had when taskpod last ran (see Dropped files below), and --pull
     # copies them into it: only from directories the source has too (not an
     # app's data/ next to its config), and not ones other steps of the task
     # write (like a secrets file written inline).
@@ -355,6 +358,23 @@ task undo-example {
     # At the end, so it runs first in an undo, before the file goes:
     undo echo "stopping the app"
 }
+
+# Dropped files. The journal also keeps which files and directories each task
+# of a task file wrote. When one is gone from the task file (a step taken out, a
+# file gone from a `directory`'s source, a path with another version in it), the
+# task's next run undoes it first, like --undo: deletes it if taskpod created it,
+# or puts back what was there before. So taking a file out of a task is enough,
+# with no step to remove it, and the task's `changed` steps run after it. -D and
+# -d show it. It's left alone if:
+# - the step or a block around it said `keep`
+# - it was there with the same content before taskpod, so taskpod never wrote it
+# - it changed since taskpod wrote it (a notice says so), or it's a directory
+#   that isn't empty
+# - any task in the file still writes it, also in a block whose guard fails
+# - a path in the task file can't be worked out without running something: it
+#   uses a secret, or a `$( )` variable or question that nothing used yet
+# Only files and directories: undo a whole task (`-u -r name`) before deleting it
+# from the task file, and a command, line or setting before taking it out.
 
 # The flags `sudo`, `terminal`, `keep`, `manual` and `interactive` can also
 # go before `task`, `subtask` or `template`, and `needs` and `lock` after its

@@ -581,25 +581,29 @@ impl<'a> Runner<'a> {
 }
 
 /// Print a summary and return whether everything succeeded. `notices` are
-/// the `notice` messages tasks reached, as (task, text), listed above it.
+/// the `notice` messages tasks reached, as (task, text), listed above it;
+/// `unchecked` counts the steps a check didn't look at (`--no-secrets`).
 pub fn summarize(
     outcomes: &[(String, Outcome)],
     start: Instant,
     opts: &Options,
     file: &Path,
     cannot: usize,
+    unchecked: usize,
     notices: &[(String, String)],
 ) -> bool {
     let count = |f: fn(&Outcome) -> bool| outcomes.iter().filter(|(_, o)| f(o)).count();
     let ran = count(|o| *o == Outcome::Ran);
     let current = count(|o| *o == Outcome::UpToDate);
     let skipped = count(|o| matches!(o, Outcome::Skipped(_)));
-    let unchecked = count(|o| matches!(o, Outcome::Unchecked(_)));
-    let not_checked = if unchecked > 0 {
-        format!(", {unchecked} not checked (secrets)")
-    } else {
-        String::new()
-    };
+    let tasks = count(|o| matches!(o, Outcome::Unchecked(_)));
+    let not_checked: Vec<String> = [(tasks, "task"), (unchecked, "step")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}{}", if n == 1 { "" } else { "s" }))
+        .collect();
+    let not_checked = (!not_checked.is_empty())
+        .then(|| format!("{} not checked (secrets)", not_checked.join(" and ")));
     let failed: Vec<&str> = outcomes
         .iter()
         .filter(|(_, o)| !o.ok())
@@ -625,9 +629,7 @@ pub fn summarize(
             let steps = if cannot == 1 { "step" } else { "steps" };
             parts.push(format!("{cannot} {steps} can't be undone"));
         }
-        if unchecked > 0 {
-            parts.push(format!("{unchecked} not checked (secrets)"));
-        }
+        parts.extend(not_checked);
         if !failed.is_empty() {
             parts.push(format!("{} failed ({})", failed.len(), failed.join(", ")));
         }
@@ -657,8 +659,14 @@ pub fn summarize(
             "{} {} {elapsed}",
             style("✓").green().bold(),
             style(format!(
-                "Nothing would change, the system matches {}{not_checked}",
-                file.display()
+                "Nothing would change, {} {}{}",
+                if not_checked.is_some() {
+                    "what was checked matches"
+                } else {
+                    "the system matches"
+                },
+                file.display(),
+                not_checked.map_or_else(String::new, |n| format!("; {n}"))
             ))
             .bold()
         ));
@@ -683,9 +691,7 @@ pub fn summarize(
         parts.push(format!("{current} up to date"));
         parts.push(format!("{skipped} skipped"));
     }
-    if unchecked > 0 {
-        parts.push(format!("{unchecked} not checked (secrets)"));
-    }
+    parts.extend(not_checked);
     if !failed.is_empty() {
         parts.push(format!("{} failed ({})", failed.len(), failed.join(", ")));
     }

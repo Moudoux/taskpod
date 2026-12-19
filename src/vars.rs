@@ -505,6 +505,8 @@ pub struct Scope<'a> {
     pub vars: &'a Vars,
     pub parent: Option<&'a Scope<'a>>,
     pub ctx: &'a Ctx,
+    /// See [`Scope::known`].
+    known: bool,
 }
 
 impl<'a> Scope<'a> {
@@ -513,6 +515,7 @@ impl<'a> Scope<'a> {
             vars,
             parent: None,
             ctx,
+            known: false,
         }
     }
 
@@ -521,6 +524,18 @@ impl<'a> Scope<'a> {
             vars,
             parent: Some(self),
             ctx: self.ctx,
+            known: self.known,
+        }
+    }
+
+    /// The same variables, but only with values that are known already: a
+    /// secret, or a lazy value nothing has used yet, is an error instead of
+    /// being worked out. For looking ahead at steps that haven't run: a
+    /// command's output could still change before they do, and it's kept.
+    pub fn known(&self) -> Scope<'a> {
+        Scope {
+            known: true,
+            ..*self
         }
     }
 
@@ -573,12 +588,19 @@ impl<'a> Scope<'a> {
 
     fn lookup(&self, name: &str, depth: usize) -> Result<String> {
         if let Some(secret) = name.strip_prefix(crate::secrets::PREFIX) {
+            if self.known {
+                bail!("'{name}' is a secret");
+            }
             return self.ctx.secrets.get(secret).map_err(|e| anyhow!(e));
         }
         let mut scope = Some(self);
         while let Some(current) = scope {
             if let Some(var) = current.vars.get(name) {
-                return current.resolve(name, var, depth);
+                let scope = Scope {
+                    known: self.known,
+                    ..*current
+                };
+                return scope.resolve(name, var, depth);
             }
             scope = current.parent;
         }
@@ -603,6 +625,11 @@ impl<'a> Scope<'a> {
 
     fn resolve(&self, name: &str, var: &Var, depth: usize) -> Result<String> {
         match var {
+            Var::Shell(_, cache) | Var::Prompt(_, cache) | Var::Tmp(cache) if self.known => cache
+                .get()
+                .cloned()
+                .ok_or_else(|| anyhow!("variable '{name}' isn't worked out yet"))?
+                .map_err(|e| anyhow!("variable '{name}': {e}")),
             Var::Literal(value) => Ok(value.clone()),
             Var::Template(template) => self.expand_depth(template, depth + 1),
             Var::Shell(command, cache) => cache

@@ -27,6 +27,9 @@
 //! And it keeps what a run still owes: a task that changed something and then
 //! failed (or was stopped) before its `changed` steps or subtasks ran. The
 //! next run finds the files up to date, so only this says to run them.
+//!
+//! And it keeps which files and directories each task has (`written`), so one
+//! that's gone from the task file can be undone on the next run.
 
 use super::target::{self, Current};
 use crate::vars::Ctx;
@@ -137,6 +140,20 @@ CREATE TABLE IF NOT EXISTS owed (
     recorded_at INTEGER NOT NULL,
     taskpod_version TEXT NOT NULL,
     PRIMARY KEY (file, task, kind)
+);
+CREATE TABLE IF NOT EXISTS written (
+    -- The main task file, like in `owed`.
+    file TEXT NOT NULL,
+    path TEXT NOT NULL,
+    -- The last task that wrote it, or found it up to date.
+    task TEXT NOT NULL,
+    root INTEGER NOT NULL,
+    dir INTEGER NOT NULL,
+    -- Its content then; NULL for directories and files with secrets.
+    sha256 TEXT,
+    recorded_at INTEGER NOT NULL,
+    taskpod_version TEXT NOT NULL,
+    PRIMARY KEY (file, path)
 );
 CREATE TABLE IF NOT EXISTS settings (
     -- The setting's `get` command.
@@ -661,6 +678,84 @@ pub fn remove_owed(ctx: &Ctx, file: &Path, task: &str, kind: Owed) -> Result<()>
         )?;
         Ok(())
     })?;
+    Ok(())
+}
+
+/// A file or directory a task has, as the last run left it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Written {
+    pub path: PathBuf,
+    /// Written as root, so what was there before is in root's journal.
+    pub root: bool,
+    pub dir: bool,
+    /// The file's content; `None` for a directory, or if it has a secret in it.
+    pub sha256: Option<String>,
+}
+
+/// What `task` of the task file `file` has written, by path.
+pub fn read_written(ctx: &Ctx, file: &Path, task: &str) -> Result<Vec<Written>> {
+    let found = with(ctx, task, false, false, false, |conn| {
+        let mut query = conn.prepare(
+            "SELECT path, root, dir, sha256 FROM written
+             WHERE file = ?1 AND task = ?2 ORDER BY path",
+        )?;
+        let rows = query.query_map(params![key(file), task], |r| {
+            Ok(Written {
+                path: PathBuf::from(r.get::<_, String>(0)?),
+                root: r.get(1)?,
+                dir: r.get(2)?,
+                sha256: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    found.ok_or_else(|| anyhow!("can't read the undo journal"))
+}
+
+/// Record what `task` has written, and forget the paths in `forget`. Writes
+/// nothing when the journal says the same already.
+pub fn update_written(
+    ctx: &Ctx,
+    file: &Path,
+    task: &str,
+    written: &[Written],
+    forget: &[PathBuf],
+) -> Result<()> {
+    with(ctx, task, false, false, true, |conn| {
+        let tx = conn.unchecked_transaction()?;
+        for path in forget {
+            tx.execute(
+                "DELETE FROM written WHERE file = ?1 AND path = ?2",
+                params![key(file), key(path)],
+            )?;
+        }
+        for w in written {
+            tx.execute(
+                "INSERT INTO written
+                     (file, path, task, root, dir, sha256, recorded_at, taskpod_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (file, path) DO UPDATE SET
+                     task = excluded.task, root = excluded.root, dir = excluded.dir,
+                     sha256 = excluded.sha256, recorded_at = excluded.recorded_at,
+                     taskpod_version = excluded.taskpod_version
+                 WHERE task != excluded.task OR root != excluded.root
+                     OR dir != excluded.dir OR sha256 IS NOT excluded.sha256",
+                params![
+                    key(file),
+                    key(&w.path),
+                    task,
+                    w.root,
+                    w.dir,
+                    w.sha256,
+                    now(),
+                    TASKPOD_VERSION
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .context("failed to record the task's files in the undo journal")?;
     Ok(())
 }
 

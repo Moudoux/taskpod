@@ -534,6 +534,8 @@ impl<'s> Parser<'s> {
                 Compare::Contains
             } else if self.eat_keyword("has-line") {
                 Compare::HasLine
+            } else if self.eat_keyword("has-words") {
+                Compare::HasWords
             } else if self.rest().starts_with('=') {
                 return Err(self.error_at(at, "compare with '==' (or '!=')"));
             } else {

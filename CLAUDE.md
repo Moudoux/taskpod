@@ -50,6 +50,10 @@ idempotent. Its main use is setting up an Arch system from
   before the change; `settle` forgets it), for the run after one that failed. Checks read as root
   only with `--root` (`Options::root`, `TaskRun::reads_as_root`). Undo itself (`undo_task`, `undo_block`,
   `undo_file`) is in `src/exec/step.rs`; `Runner::run` reverses dependencies when `Options::undo`.
+- `src/exec/step/dropped.rs`: files a task no longer has are undone before its steps (`undo_dropped`), from
+  the user's journal's `written` table (`TaskRun::wrote`, saved by `save_written`). Every path in the
+  task file is worked out first, guards ignored (`block_paths`), with `Scope::known`, which never runs a
+  lazy variable; one it can't work out means nothing is undone. A new step that writes files needs both.
 - `src/exec/graph.rs`: `--graph` (tree, dot, mermaid) of the tasks `select` picks, from the file alone.
 - `src/exec/sources.rs`: `--sources`, a tree of the files a task file reads, by the file naming them:
   `TaskFile::declarations` (include/env/secrets/age-key, recorded by the parser), `from` sources and
