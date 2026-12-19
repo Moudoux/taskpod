@@ -828,6 +828,24 @@ impl TaskFile {
         }
     }
 
+    /// Whether a `changed` guard is on `step` or anywhere in it.
+    pub fn has_changed(&self, step: &Step) -> bool {
+        match step {
+            Step::Block(block) => self.block_has_changed(block),
+            Step::Call { template, .. } => self.block_has_changed(&self.templates[template].body),
+            _ => false,
+        }
+    }
+
+    fn block_has_changed(&self, block: &Block) -> bool {
+        block.guards.iter().any(|g| matches!(g, Guard::Changed))
+            || block.steps.iter().any(|s| self.has_changed(s))
+            || block
+                .otherwise
+                .as_deref()
+                .is_some_and(|b| self.block_has_changed(b))
+    }
+
     /// Names of every lock used anywhere in the file.
     pub fn lock_names(&self) -> BTreeSet<String> {
         let blocks = self

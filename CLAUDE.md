@@ -45,7 +45,9 @@ idempotent. Its main use is setting up an Arch system from
   (`target::replace` for the user's, the root `INSTALL` for root's). `Ctx::journal` overrides the place
   (`user.db`, `root.db`), and test builds always use the task file's directory. The user's journal also keeps `fingerprints` (sha256 and stat) of
   root-only files taskpod wrote without a secret in them, which checks without root trust while the
-  file's stat is the same (`TaskRun::fingerprinted`, `keep_fingerprint`). Checks read as root
+  file's stat is the same (`TaskRun::fingerprinted`, `keep_fingerprint`). Its `owed` table
+  keeps `changed` steps and subtasks that still have to run after a change (`TaskRun::owe`, written
+  before the change; `settle` forgets it), for the run after one that failed. Checks read as root
   only with `--root` (`Options::root`, `TaskRun::reads_as_root`). Undo itself (`undo_task`, `undo_block`,
   `undo_file`) is in `src/exec/step.rs`; `Runner::run` reverses dependencies when `Options::undo`.
 - `src/exec/graph.rs`: `--graph` (tree, dot, mermaid) of the tasks `select` picks, from the file alone.

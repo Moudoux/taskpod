@@ -131,6 +131,9 @@ task hello {
     # like restarting a service after its config file. In a template, a
     # `changed` line makes the whole call wait for a change before it in the
     # calling task. `changed run <command>` is a block with one command.
+    # If the task fails or is stopped after the change, before its last
+    # `changed` step is done, the next run does all of its `changed` steps,
+    # though the files are up to date by then (the journal remembers it).
     # In undo: a `changed` block (or template) with only `run` commands, and
     # no `undo` or `keep`, runs again once the files, lines and settings right
     # before it (back to the command or template call before them) are undone,
@@ -160,7 +163,8 @@ task hello {
 
 # Subtasks run after their parent, and only if the parent changed something:
 # not when it was skipped or everything in it was already up to date. Unlike
-# a `changed` block, a subtask is its own task, so it can be run with -r.
+# a `changed` block, a subtask is its own task, so it can be run with -r. One
+# that didn't finish after its parent changed something runs again next time.
 subtask world of hello {
     run echo "world"
 }

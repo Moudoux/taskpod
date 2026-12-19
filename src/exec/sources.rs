@@ -49,6 +49,35 @@ pub fn render(file: &TaskFile, order: &[String], extra: &Extra) -> String {
     out
 }
 
+/// The secrets the task's own steps use, outside blocks and template calls
+/// (whose guards may skip them): it can't finish without these.
+pub(super) fn certain_secrets(file: &TaskFile, task: &Task) -> BTreeSet<String> {
+    let sources = Sources {
+        file,
+        selected: HashSet::new(),
+    };
+    let layers = [&task.vars, &file.vars];
+    let mut found = Found::default();
+    for step in &task.body.steps {
+        match step {
+            Step::Run(text) => found.scan(text, &layers),
+            Step::Line(line) => found.scan(&line.text, &layers),
+            Step::Setting(setting) => found.scan(&setting.value, &layers),
+            Step::File(file) => match &file.source {
+                FileSource::Inline(text) => found.scan(text, &layers),
+                FileSource::Copy(source) if file.template => {
+                    for text in sources.templated(source, file.dir) {
+                        found.scan(&text, &layers);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    found.secrets
+}
+
 struct Node {
     label: String,
     children: Vec<Node>,
@@ -311,6 +340,11 @@ impl Found {
         let mut rest = text;
         while let Some(start) = rest.find("{{") {
             let after = &rest[start + 2..];
+            // `\{{` is literal text.
+            if rest[..start].ends_with('\\') {
+                rest = after;
+                continue;
+            }
             let Some(end) = after.find("}}") else {
                 return;
             };

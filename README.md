@@ -66,6 +66,14 @@ directory only root can enter) shows as unreadable; `--root` asks for sudo once
 and reads those as root, along with root's undo journal. The `if` and
 `unless` checks still run as you, and nothing is written.
 
+A task that fails or is stopped after changing something (a failing command,
+Ctrl-C, a lost connection) still owes its `changed` steps and subtasks, like
+restarting a service after its config file. taskpod records that in its journal
+on the machine before the change, so the next run does them even though the
+files are up to date by then, and `-d` and `-D` show them. Secrets that a
+task's own steps use (outside blocks and template calls) are decrypted before
+it changes anything, so a wrong PIN fails it with nothing half done.
+
 While running, each task gets a live spinner showing its latest output above
 an overall progress bar; a failed task prints its last output. Questions
 (`ask`, `confirm`, `choose`, `input`) pause the display. Commands that use

@@ -433,11 +433,23 @@ impl<'a> Runner<'a> {
                         && !self.opts.undo
                         && outcomes[index[parent.as_str()]] != Some(Outcome::Ran)
                     {
-                        let why = match outcomes[index[parent.as_str()]] {
+                        let parent_outcome = &outcomes[index[parent.as_str()]];
+                        let why = match parent_outcome {
                             Some(Outcome::Unchecked(_)) => "wasn't checked",
                             _ => "had nothing to do",
                         };
-                        Some(Outcome::Skipped(format!("{parent} {why}")))
+                        // An earlier run changed the parent, but this didn't finish after it.
+                        let owed = if *parent_outcome == Some(Outcome::UpToDate) {
+                            let (ctx, path) = (&self.file.ctx, &self.file.path);
+                            journal::is_owed(ctx, path, &task.name, journal::Owed::Subtask)
+                        } else {
+                            Ok(false)
+                        };
+                        match owed {
+                            Ok(true) => None,
+                            Ok(false) => Some(Outcome::Skipped(format!("{parent} {why}"))),
+                            Err(e) => Some(Outcome::Failed(format!("{e:#}"))),
+                        }
                     } else {
                         None
                     };

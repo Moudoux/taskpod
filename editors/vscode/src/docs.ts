@@ -125,7 +125,7 @@ export const KEYWORDS: Record<string, KeywordDoc> = {
   changed: {
     places: ["body"],
     summary:
-      "Only if an earlier step in this task changed something, like restarting a service after its config file. `changed {` guards a block, `changed run <command>` is a block with one command; in a template, a `changed` line makes the call wait for a change before it in the calling task. In undo, one with only `run` commands (no `undo` or `keep`) runs again once the files, lines and settings right before it are undone (back to the command or template call before them), if that changed something; one with an `undo` runs that where it stands. A subtask does the same as its own task.",
+      "Only if an earlier step in this task changed something, like restarting a service after its config file. `changed {` guards a block, `changed run <command>` is a block with one command; in a template, a `changed` line makes the call wait for a change before it in the calling task. If the task fails after the change, the next run still does its `changed` steps. In undo, one with only `run` commands (no `undo` or `keep`) runs again once the files, lines and settings right before it are undone (back to the command or template call before them), if that changed something; one with an `undo` runs that where it stands. A subtask does the same as its own task.",
     syntax: 'file "/etc/app.conf" sudo from "files/app.conf"\nchanged run sudo systemctl try-restart app',
     snippet: "changed {\n\t$0\n}",
   },

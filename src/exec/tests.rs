@@ -3027,3 +3027,140 @@ fn adopt_records_what_new_says() {
     assert_eq!(read(dir.path(), "theirs"), "z\n");
     assert_eq!(read(dir.path(), "elsewhere"), "w\n");
 }
+
+/// Run `source` with a fake sops, which fails until a file `pin` is there.
+#[cfg(unix)]
+fn run_with_pin(source: &str, dir: &Path, mode: Mode) -> HashMap<String, Outcome> {
+    let sops = dir.join("fake-sops");
+    if !sops.exists() {
+        let script = format!(
+            "#!/bin/sh\n[ -e {}/pin ] || {{ echo pin invalid >&2; exit 1; }}\ncat \"$4\"\n",
+            dir.display()
+        );
+        crate::test_util::write_script(&sops, &script);
+        std::fs::write(dir.join("secrets.json"), r#"{"env": "KEY=owed-secret"}"#).unwrap();
+    }
+    let mut file = parse_str(source, dir).unwrap_or_else(|e| panic!("{e:#}"));
+    file.ctx.secrets.set_program(sops.display().to_string());
+    let mut opts = options(1);
+    opts.mode = mode;
+    let order = select(&file, &[]).unwrap();
+    Runner::new(&file, &opts).run(&order).into_iter().collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wrong_pin_fails_before_anything_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+        secrets "secrets.json"
+        task stack {
+            file "compose.yaml" "v2\n"
+            file ".env" mode 600 "{{ secrets.env }}"
+            changed run echo up >> log
+        }
+        task escaped {
+            file "literal" "\{{ secrets.nope }}"
+        }
+    "#;
+    let outcomes = run_with_pin(source, dir.path(), Mode::Run);
+    assert!(
+        matches!(&outcomes["stack"], Outcome::Failed(e) if e.contains("pin invalid")),
+        "{outcomes:?}"
+    );
+    assert_eq!(outcomes["escaped"], Outcome::Ran);
+    assert!(!dir.path().join("compose.yaml").exists());
+    std::fs::write(dir.path().join("pin"), "").unwrap();
+    let outcomes = run_with_pin(source, dir.path(), Mode::Run);
+    assert_eq!(outcomes["stack"], Outcome::Ran);
+    assert_eq!(read(dir.path(), "log"), "up\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_steps_run_after_a_failed_run() {
+    let dir = tempfile::tempdir().unwrap();
+    // The secret is in a template call, so it's only needed after the change.
+    let source = r#"
+        secrets "secrets.json"
+        template env {
+            file ".env" "{{ secrets.env }}"
+        }
+        template up {
+            changed
+            run echo up >> log
+        }
+        task stack {
+            file "compose.yaml" "v2\n"
+            env
+            up
+        }
+    "#;
+    std::fs::write(dir.path().join(".env"), "KEY=owed-secret").unwrap();
+    let outcomes = run_with_pin(source, dir.path(), Mode::Run);
+    assert!(matches!(&outcomes["stack"], Outcome::Failed(_)));
+    assert_eq!(read(dir.path(), "compose.yaml"), "v2\n");
+    assert_eq!(read(dir.path(), "log"), "");
+
+    // Every file is up to date now, but the restart is still to do; a check
+    // says so, and doesn't count as doing it.
+    std::fs::write(dir.path().join("pin"), "").unwrap();
+    for mode in [Mode::Diff, Mode::DryRun, Mode::Run] {
+        let outcomes = run_with_pin(source, dir.path(), mode);
+        assert_eq!(outcomes["stack"], Outcome::Ran, "{mode:?}");
+    }
+    assert_eq!(read(dir.path(), "log"), "up\n");
+    let outcomes = run_with_pin(source, dir.path(), Mode::Run);
+    assert_eq!(outcomes["stack"], Outcome::UpToDate);
+    assert_eq!(read(dir.path(), "log"), "up\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_changed_step_runs_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+        task stack {
+            file "app.conf" "v1\n"
+            changed run echo up >> log; test -e works
+            run echo last >> log; test -e works
+        }
+    "#;
+    for _ in 0..2 {
+        let outcomes = run(source, dir.path(), &options(1), &[]);
+        assert!(matches!(&outcomes["stack"], Outcome::Failed(_)));
+    }
+    assert_eq!(read(dir.path(), "log"), "up\nup\n");
+
+    // What fails after the last `changed` step doesn't repeat that step.
+    let source = &source.replace("up >> log; test -e works", "up >> log");
+    for _ in 0..2 {
+        let outcomes = run(source, dir.path(), &options(1), &[]);
+        assert!(matches!(&outcomes["stack"], Outcome::Failed(_)));
+    }
+    assert_eq!(read(dir.path(), "log"), "up\nup\nup\nlast\nlast\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn subtasks_run_after_a_failed_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+        task conf {
+            file "app.conf" "v1\n"
+        }
+        subtask restart of conf {
+            run test -e works && echo restart >> log
+        }
+    "#;
+    let outcomes = run(source, dir.path(), &options(1), &[]);
+    assert_eq!(outcomes["conf"], Outcome::Ran);
+    assert!(matches!(&outcomes["restart"], Outcome::Failed(_)));
+    std::fs::write(dir.path().join("works"), "").unwrap();
+    let outcomes = run(source, dir.path(), &options(1), &[]);
+    assert_eq!(outcomes["conf"], Outcome::UpToDate);
+    assert_eq!(outcomes["restart"], Outcome::Ran);
+    let outcomes = run(source, dir.path(), &options(1), &[]);
+    assert!(matches!(&outcomes["restart"], Outcome::Skipped(_)));
+    assert_eq!(read(dir.path(), "log"), "restart\n");
+}

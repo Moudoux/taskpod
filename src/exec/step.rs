@@ -2,7 +2,7 @@
 
 mod adopt;
 
-use super::journal::{self, Entry, Previous};
+use super::journal::{self, Entry, Owed, Previous};
 use super::target::{self, Current, DirState, describe};
 use super::{Mode, Outcome, Runner, StepKind, StepRecord, TaskReport, pull, sudo};
 use crate::ast::{
@@ -63,6 +63,13 @@ pub(crate) struct TaskRun<'r> {
     /// Whether a step before the current block changed something, for
     /// `changed` guards: `changed` only counts the block's own steps.
     changed_before: bool,
+    /// Whether the step running now, or one after it in the task, has a
+    /// `changed` guard that a change has to reach.
+    followed: bool,
+    /// Whether the journal says this task's `changed` steps have to run.
+    owed: bool,
+    /// Whether the journal says the subtasks have to run.
+    subtasks_owed: bool,
     /// The live line, when running for real.
     line: Option<TaskLine>,
     /// Lines shown under the task's status line when it's done: the plan in
@@ -85,6 +92,9 @@ impl<'r> TaskRun<'r> {
             cwd: PathBuf::new(),
             changed: false,
             changed_before: false,
+            followed: false,
+            owed: false,
+            subtasks_owed: false,
             terminal: 0,
             line: None,
             lines: Vec::new(),
@@ -122,8 +132,65 @@ impl<'r> TaskRun<'r> {
         let task_scope = root.child(&self.task.vars);
         let tmp = crate::vars::tmp_vars(&task_scope, self.checking());
         let scope = task_scope.child(&tmp);
-        let result = self.run_task(&scope);
+        let result = self.run_task(&scope).and_then(|outcome| {
+            self.settle(&outcome)?;
+            Ok(outcome)
+        });
         self.remove_tmp(&tmp, result)
+    }
+
+    /// Before a change: record in the journal that the `changed` steps after
+    /// it and the subtasks have to run. If this run fails or is stopped before
+    /// they do, the next one finds nothing to change, but still runs them.
+    fn owe(&mut self) -> Result<()> {
+        if self.checking() || self.runner.opts.undo {
+            return Ok(());
+        }
+        let file = self.runner.file;
+        let mut owed = Vec::new();
+        if self.followed && !self.owed {
+            owed.push((self.task.name.as_str(), Owed::Changed));
+        }
+        if !self.subtasks_owed {
+            let subtasks = file
+                .tasks
+                .values()
+                .filter(|t| !t.manual && t.parent.as_ref() == Some(&self.task.name));
+            owed.extend(subtasks.map(|t| (t.name.as_str(), Owed::Subtask)));
+        }
+        if !owed.is_empty() {
+            journal::record_owed(&file.ctx, &file.path, &self.task.name, &owed)?;
+        }
+        self.owed |= self.followed;
+        self.subtasks_owed = true;
+        Ok(())
+    }
+
+    /// The task is done: forget what it owed. One its guards skipped still
+    /// owes its `changed` steps.
+    fn settle(&mut self, outcome: &Outcome) -> Result<()> {
+        if self.checking() {
+            return Ok(());
+        }
+        let file = self.runner.file;
+        let task = self.task;
+        let undo = self.runner.opts.undo;
+        if task.parent.is_some() {
+            journal::remove_owed(&file.ctx, &file.path, &task.name, Owed::Subtask)?;
+        }
+        let done = matches!(outcome, Outcome::Ran | Outcome::UpToDate);
+        let undone = undo && done && task.body.steps.iter().any(|s| file.has_changed(s));
+        if undone || self.owed && done {
+            self.forget_owed()?;
+        }
+        Ok(())
+    }
+
+    fn forget_owed(&mut self) -> Result<()> {
+        let file = self.runner.file;
+        journal::remove_owed(&file.ctx, &file.path, &self.task.name, Owed::Changed)?;
+        self.owed = false;
+        Ok(())
     }
 
     /// Remove a `{{ tmp }}` directory once what used it is done. Failing to
@@ -155,6 +222,22 @@ impl<'r> TaskRun<'r> {
             return Ok(Outcome::Skipped(scope.expand(&reason).unwrap_or(reason)));
         }
         let task = self.task;
+        let file = self.runner.file;
+        if !self.runner.opts.pull && task.body.steps.iter().any(|s| file.has_changed(s)) {
+            self.owed = journal::is_owed(&file.ctx, &file.path, &task.name, Owed::Changed)?;
+            if self.owed {
+                self.changed_before = true;
+                let note = "an earlier run stopped after a change, so `changed` steps run now";
+                self.record(0, StepKind::Note, note);
+                self.push(0, style(note).dim().to_string());
+            }
+        }
+        if !self.checking() {
+            // Fail on a secret (a wrong PIN) before changing anything, not halfway.
+            for name in super::sources::certain_secrets(file, task) {
+                file.ctx.secrets.get(&name).map_err(|e| anyhow!(e))?;
+            }
+        }
         self.block(&task.body, &scope, 0)?;
         Ok(if self.changed {
             Outcome::Ran
@@ -310,7 +393,16 @@ impl<'r> TaskRun<'r> {
     }
 
     fn block_steps(&mut self, block: &'r Block, scope: &Scope, depth: usize) -> Result<()> {
-        for step in &block.steps {
+        for (i, step) in block.steps.iter().enumerate() {
+            // Only the task's own steps are at depth 0.
+            if depth == 0 {
+                let file = self.runner.file;
+                self.followed = block.steps[i..].iter().any(|s| file.has_changed(s));
+                // The last `changed` step ran: a failure after it owes nothing.
+                if !self.followed && self.owed && !self.checking() {
+                    self.forget_owed()?;
+                }
+            }
             let result = self.step(step, scope, depth);
             // Checks with `--no-secrets` go on past steps that need secrets.
             if let Err(e) = &result
@@ -481,6 +573,7 @@ impl<'r> TaskRun<'r> {
             }
             return Ok(());
         }
+        self.owe()?;
         self.status(&ui::command(&first_line(script)));
         if let Some(line) = &self.line
             && line.shows_live_output()
@@ -743,6 +836,7 @@ impl<'r> TaskRun<'r> {
                 Ok(())
             }
             Mode::Run => {
+                self.owe()?;
                 self.remember(file, &path, existing, missing, stat, owner.is_some())?;
                 target::write(
                     ctx,
@@ -887,6 +981,7 @@ impl<'r> TaskRun<'r> {
                 mtime: None,
             }),
         };
+        self.owe()?;
         if let Some(previous) = &previous {
             journal::record(ctx, &task, &path, root, previous)?;
         }
@@ -1265,6 +1360,7 @@ impl<'r> TaskRun<'r> {
                 Ok(())
             }
             Mode::Run => {
+                self.owe()?;
                 let task = self.task.name.clone();
                 let root = step.sudo;
                 // What taskpod changed, before changing it.

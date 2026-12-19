@@ -23,6 +23,10 @@
 //! sha256 with what `stat` said about it then. A check without root can stat
 //! the file, and while the stat is the same (any write changes its ctime),
 //! the fingerprint says what's in it. Never for content with a secret in it.
+//!
+//! And it keeps what a run still owes: a task that changed something and then
+//! failed (or was stopped) before its `changed` steps or subtasks ran. The
+//! next run finds the files up to date, so only this says to run them.
 
 use super::target::{self, Current};
 use crate::vars::Ctx;
@@ -122,6 +126,17 @@ CREATE TABLE IF NOT EXISTS fingerprints (
     task TEXT NOT NULL,
     recorded_at INTEGER NOT NULL,
     taskpod_version TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS owed (
+    -- The main task file, since others can have tasks of the same name.
+    file TEXT NOT NULL,
+    task TEXT NOT NULL,
+    -- 'changed' (the task's `changed` steps) or 'subtask' (the task itself,
+    -- after its parent changed something).
+    kind TEXT NOT NULL CHECK (kind IN ('changed', 'subtask')),
+    recorded_at INTEGER NOT NULL,
+    taskpod_version TEXT NOT NULL,
+    PRIMARY KEY (file, task, kind)
 );
 CREATE TABLE IF NOT EXISTS settings (
     -- The setting's `get` command.
@@ -583,6 +598,67 @@ pub fn record_setting(ctx: &Ctx, task: &str, get: &str, value: &str) -> Result<(
 pub fn remove_setting(ctx: &Ctx, task: &str, get: &str) -> Result<()> {
     with(ctx, task, false, false, true, |conn| {
         conn.execute("DELETE FROM settings WHERE get = ?1", [get])?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// What has to run because something before it changed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Owed {
+    /// A task's `changed` steps.
+    Changed,
+    /// A subtask, after its parent.
+    Subtask,
+}
+
+impl Owed {
+    fn name(self) -> &'static str {
+        match self {
+            Owed::Changed => "changed",
+            Owed::Subtask => "subtask",
+        }
+    }
+}
+
+/// Whether an earlier run of the task file `file` left this to do.
+pub fn is_owed(ctx: &Ctx, file: &Path, task: &str, kind: Owed) -> Result<bool> {
+    let found = with(ctx, task, false, false, false, |conn| {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM owed WHERE file = ?1 AND task = ?2 AND kind = ?3",
+                params![key(file), task, kind.name()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    })?;
+    found.ok_or_else(|| anyhow!("can't read the undo journal"))
+}
+
+/// Record what has to run after a change `task` is about to make.
+pub fn record_owed(ctx: &Ctx, file: &Path, task: &str, owed: &[(&str, Owed)]) -> Result<()> {
+    with(ctx, task, false, false, true, |conn| {
+        for (name, kind) in owed {
+            conn.execute(
+                "INSERT OR IGNORE INTO owed (file, task, kind, recorded_at, taskpod_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![key(file), name, kind.name(), now(), TASKPOD_VERSION],
+            )?;
+        }
+        Ok(())
+    })
+    .context("failed to record what follows a change in the undo journal")?;
+    Ok(())
+}
+
+/// Forget what `task` owed, once it ran.
+pub fn remove_owed(ctx: &Ctx, file: &Path, task: &str, kind: Owed) -> Result<()> {
+    with(ctx, task, false, false, true, |conn| {
+        conn.execute(
+            "DELETE FROM owed WHERE file = ?1 AND task = ?2 AND kind = ?3",
+            params![key(file), task, kind.name()],
+        )?;
         Ok(())
     })?;
     Ok(())
