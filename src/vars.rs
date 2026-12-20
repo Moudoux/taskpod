@@ -153,6 +153,15 @@ impl Vars {
     }
 }
 
+/// The variable a script with a secret in it is in, and the script that runs
+/// it, taking it out of the environment first so its commands don't get it.
+const SCRIPT_ENV: &str = "TASKPOD_SCRIPT";
+const RUN_FROM_ENV: &str = "eval \"unset TASKPOD_SCRIPT\n$TASKPOD_SCRIPT\"";
+
+/// Shorter lines a command prints aren't hidden, even when it used a secret:
+/// `true` or a number would hide the same text everywhere.
+const MIN_DERIVED_SECRET: usize = 16;
+
 /// How commands are run: the shell and the environment shared by all tasks.
 #[derive(Debug, Clone)]
 pub struct Ctx {
@@ -234,13 +243,31 @@ impl Ctx {
         }
     }
 
+    /// What the shell gets as its script argument, and the script to put in
+    /// its environment, if it's there instead. Every user can read command
+    /// lines, so a script with a secret in it goes through the environment,
+    /// which only the user and root can read. Shells that aren't POSIX ones
+    /// get it as it is.
+    fn script_arg<'s>(&self, script: &'s str) -> (&'s str, Option<&'s str>) {
+        let shell = Path::new(&self.shell[0]).file_name();
+        let posix = ["sh", "bash", "dash", "ash", "ksh", "zsh"];
+        let posix = posix.iter().any(|name| shell == Some(name.as_ref()));
+        if posix && crate::ui::redact(script) != script {
+            (RUN_FROM_ENV, Some(script))
+        } else {
+            (script, None)
+        }
+    }
+
     fn local_command(&self, script: &str, cwd: &Path) -> Command {
+        let (arg, from_env) = self.script_arg(script);
         let mut command = Command::new(&self.shell[0]);
         command
             .args(&self.shell[1..])
-            .arg(script)
+            .arg(arg)
             .current_dir(cwd)
-            .envs(self.exports.iter().map(|(k, v)| (k, v)));
+            .envs(self.exports.iter().map(|(k, v)| (k, v)))
+            .envs(from_env.map(|script| (SCRIPT_ENV, script)));
         command
     }
 
@@ -257,11 +284,15 @@ impl Ctx {
         for (key, value) in &self.exports {
             out.push_str(&format!("{key}={}; export {key}\n", quote(value)));
         }
+        let (arg, from_env) = self.script_arg(script);
+        if let Some(script) = from_env {
+            out.push_str(&format!("{SCRIPT_ENV}={} ", quote(script)));
+        }
         let argv: Vec<String> = self
             .shell
             .iter()
             .map(String::as_str)
-            .chain([script])
+            .chain([arg])
             .map(quote)
             .collect();
         out.push_str(&argv.join(" "));
@@ -637,8 +668,19 @@ impl<'a> Scope<'a> {
                     let command = self
                         .expand_depth(command, depth + 1)
                         .map_err(|e| e.to_string())?;
-                    self.ctx
-                        .capture(&command, &self.ctx.default_cwd(&self.ctx.dir))
+                    let value = self
+                        .ctx
+                        .capture(&command, &self.ctx.default_cwd(&self.ctx.dir))?;
+                    // What a secret was exchanged for (a login's token) is one too.
+                    if crate::ui::redact(&command) != command {
+                        let lines: Vec<String> = value
+                            .lines()
+                            .filter(|line| line.trim().chars().count() >= MIN_DERIVED_SECRET)
+                            .map(String::from)
+                            .collect();
+                        crate::ui::add_redactions(&lines);
+                    }
+                    Ok(value)
                 })
                 .clone()
                 .map_err(|e| anyhow!("variable '{name}': {e}")),

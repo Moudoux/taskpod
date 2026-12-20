@@ -1827,14 +1827,7 @@ impl<'r> TaskRun<'r> {
             self.current(depth, &format!("{label} · {}", shown_value(&wanted)));
             return Ok(());
         }
-        let from = match &current {
-            Ok(value) => shown_value(value),
-            Err(_) => "(get failed)".to_string(),
-        };
-        self.change(
-            depth,
-            &format!("{label} · {from} → {}", shown_value(&wanted)),
-        );
+        self.setting_change(depth, &label, &current, &wanted, "");
         if self.checking() {
             return Ok(());
         }
@@ -1850,6 +1843,13 @@ impl<'r> TaskRun<'r> {
             .capture(&get, &self.cwd)
             .map_err(|e| anyhow!("after `set`: {e}"))?;
         if now != wanted {
+            if now.contains('\n') || wanted.contains('\n') {
+                self.show_diff(depth, &now, &wanted);
+                bail!(
+                    "`set` ran, but `{}` doesn't print the value, see the diff",
+                    first_line(&get)
+                );
+            }
             bail!(
                 "`set` ran, but `{}` prints {} instead of {}",
                 first_line(&get),
@@ -1858,6 +1858,33 @@ impl<'r> TaskRun<'r> {
             );
         }
         Ok(())
+    }
+
+    /// Say that a setting changes from what `get` printed, with a diff when
+    /// a value has several lines, and why `get` failed if it did.
+    fn setting_change(
+        &mut self,
+        depth: usize,
+        label: &str,
+        from: &std::result::Result<String, String>,
+        to: &str,
+        note: &str,
+    ) {
+        let from = match from {
+            Ok(from) if from.contains('\n') || to.contains('\n') => {
+                self.change(depth, &format!("{label}{note}"));
+                if self.mode() == Mode::Diff {
+                    self.show_diff(depth, from, to);
+                }
+                return;
+            }
+            Ok(from) => shown_value(from),
+            Err(_) => "(get failed)".to_string(),
+        };
+        self.change(
+            depth,
+            &format!("{label} · {from} → {}{note}", shown_value(to)),
+        );
     }
 
     /// Run a setting's `set` with `{{ value }}`.
@@ -1923,19 +1950,12 @@ impl<'r> TaskRun<'r> {
             return Ok(());
         }
         let edited = current.as_deref() != Ok(wanted);
-        let from = match &current {
-            Ok(value) => shown_value(value),
-            Err(_) => "(get failed)".to_string(),
-        };
         let note = if edited {
             " · changed since taskpod set it"
         } else {
             ""
         };
-        self.change(
-            depth,
-            &format!("{label} · {from} → {}{note}", shown_value(&old)),
-        );
+        self.setting_change(depth, label, &current, &old, note);
         if !write {
             return Ok(());
         }
@@ -2458,7 +2478,9 @@ fn is_config(step: &Step) -> bool {
 
 /// A setting's value in a label: quoted when empty or spaced.
 fn shown_value(value: &str) -> String {
-    if value.is_empty() || value.contains(char::is_whitespace) {
+    if value.contains('\n') {
+        format!("({} lines)", value.lines().count())
+    } else if value.is_empty() || value.contains(char::is_whitespace) {
         format!("{value:?}")
     } else {
         value.to_string()

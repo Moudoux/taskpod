@@ -50,6 +50,11 @@ let today = $(date +%A)        # shell output, run once when first used
 # Decrypted with `sops` the first time a secret is used, so runs that don't
 # use one need no key. Values are hidden from output (shown as ••••), and
 # `taskpod FILE --secrets other.yaml` adds files from the command line.
+# What a `$( )` variable's command prints is hidden too when the command uses
+# a secret, like a token it logged in for (lines of 16 characters and more).
+# A script with a secret in it never shows in the process list (with a POSIX
+# shell), but the arguments of the programs it starts do: give those a secret
+# through stdin or a file, `printf '%s' '{{ secrets.name }}' | program`.
 # A `*` or `?` in the file name (not its directories) names every file there
 # that matches, in order:
 #   secrets "secrets.yaml"
@@ -309,7 +314,7 @@ task setup {
     # A `setting` is a value that commands read and write. `get` prints it
     # (compared trimmed); when that's not the value, `set` runs with it as
     # {{ value }}, and then `get` must print it. Diffs show the old and new
-    # value. The journal keeps what `get` printed before taskpod first set
+    # value, as a diff when one has several lines. The journal keeps what `get` printed before taskpod first set
     # it, so --undo sets that again (`keep`: undo leaves it). `default "x"` is
     # what undo sets without a record, like for a value set before taskpod
     # kept one. `get` and `set` can be `{` blocks like `run`. `setting name =

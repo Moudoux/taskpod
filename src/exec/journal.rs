@@ -584,9 +584,16 @@ pub fn record_fingerprint(
     Ok(())
 }
 
+/// A setting's `get` as the journal knows it: without its secrets, which
+/// don't belong in the journal and can change (a token is new in every run).
+fn setting_key(get: &str) -> std::borrow::Cow<'_, str> {
+    crate::ui::redact(get)
+}
+
 /// The value a setting had before taskpod first set it, if recorded. Kept
 /// in the user's journal: it's the output of a command the user can run.
 pub fn read_setting(ctx: &Ctx, task: &str, get: &str) -> Result<Option<String>> {
+    let get = &*setting_key(get);
     let value = with(ctx, task, false, false, false, |conn| {
         Ok(conn
             .query_row("SELECT value FROM settings WHERE get = ?1", [get], |r| {
@@ -599,6 +606,7 @@ pub fn read_setting(ctx: &Ctx, task: &str, get: &str) -> Result<Option<String>> 
 
 /// Record a setting's value before taskpod sets it, unless it's recorded already.
 pub fn record_setting(ctx: &Ctx, task: &str, get: &str, value: &str) -> Result<()> {
+    let get = &*setting_key(get);
     with(ctx, task, false, false, true, |conn| {
         conn.execute(
             "INSERT OR IGNORE INTO settings (get, value, task, recorded_at, taskpod_version)
@@ -613,6 +621,7 @@ pub fn record_setting(ctx: &Ctx, task: &str, get: &str, value: &str) -> Result<(
 
 /// Forget a setting, once it's undone.
 pub fn remove_setting(ctx: &Ctx, task: &str, get: &str) -> Result<()> {
+    let get = &*setting_key(get);
     with(ctx, task, false, false, true, |conn| {
         conn.execute("DELETE FROM settings WHERE get = ?1", [get])?;
         Ok(())

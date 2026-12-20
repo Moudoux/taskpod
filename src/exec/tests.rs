@@ -3336,3 +3336,123 @@ fn dropped_root_files_are_undone_as_root() {
     );
     assert!(!home.join("etc/old.conf").exists());
 }
+
+/// A task file with a fake sops that has `key: <secret>`, and shows the
+/// command line of the shell running each script.
+#[cfg(target_os = "linux")]
+fn parse_with_secret(source: &str, dir: &Path, secret: &str) -> TaskFile {
+    let sops = dir.join("fake-sops");
+    crate::test_util::write_script(
+        &sops,
+        &format!("#!/bin/sh\necho '{{\"key\":\"{secret}\"}}'\n"),
+    );
+    std::fs::write(dir.join("s.yaml"), "").unwrap();
+    let mut file = parse_str(source, dir).unwrap();
+    file.ctx.secrets.set_program(sops.display().to_string());
+    file.ctx.secrets.add(dir.join("s.yaml"));
+    file
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn secrets_stay_out_of_command_lines_and_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("state"), "off\n").unwrap();
+    // The login's token is new each time, like a real one.
+    let source = r#"
+        let token = $(echo x >> logins; echo "derived-from-{{ secrets.key }}-$(wc -l < logins)" | tr a-z A-Z)
+        task login {
+            setting state = "on" {
+                get {
+                    : '{{ token }}'
+                    tr '\0' ' ' < /proc/$$/cmdline >> cmdlines
+                    env | grep -c TASKPOD_SCRIPT >> leaked || true
+                    cat state
+                }
+                set {
+                    : '{{ secrets.key }}'
+                    tr '\0' ' ' < /proc/$$/cmdline >> cmdlines
+                    printf '%s\n' "{{ value }}" > state
+                }
+            }
+        }
+    "#;
+    let secret = "argv-test-secret-value";
+    let go = |undo: bool| {
+        let file = parse_with_secret(source, dir.path(), secret);
+        let mut opts = options(1);
+        opts.undo = undo;
+        Runner::new(&file, &opts).run(&["login".to_string()])[0]
+            .1
+            .clone()
+    };
+    assert_eq!(go(false), Outcome::Ran);
+    assert_eq!(read(dir.path(), "state"), "on\n");
+    let seen = read(dir.path(), "cmdlines");
+    assert!(seen.contains("eval"), "{seen}");
+    assert!(!seen.to_lowercase().contains(secret), "{seen}");
+    assert!(read(dir.path(), "leaked").lines().all(|n| n == "0"));
+    for entry in std::fs::read_dir(dir.path().join(".taskpod-journal")).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        let text = String::from_utf8_lossy(&bytes).to_lowercase();
+        assert!(!text.contains(secret));
+    }
+    // With another token, undo still finds what the setting was.
+    assert_eq!(go(true), Outcome::Ran);
+    assert_eq!(read(dir.path(), "state"), "off\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn secrets_stay_out_of_remote_command_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let (remote, home) = fake_remote(dir.path());
+    let source = r#"
+        task t {
+            run {
+                : 'it''s {{ secrets.key }}'
+                tr '\0' ' ' < /proc/$$/cmdline > cmdline
+                echo "{{ secrets.key }}" > value
+            }
+        }
+    "#;
+    let secret = "remote-argv-test-secret";
+    let mut file = parse_with_secret(source, dir.path(), secret);
+    file.ctx.remote = Some(remote);
+    let outcomes = Runner::new(&file, &options(1)).run(&["t".to_string()]);
+    assert_eq!(outcomes[0].1, Outcome::Ran, "{outcomes:?}");
+    assert_eq!(read(&home, "value"), format!("{secret}\n"));
+    let cmdline = read(&home, "cmdline");
+    assert!(
+        cmdline.contains("eval") && !cmdline.contains(secret),
+        "{cmdline}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_with_several_lines_show_a_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("state"), "a\nb\n").unwrap();
+    let source = r#"
+        let wanted = $(printf 'a\nc\n')
+        task t {
+            setting doc = "{{ wanted }}" {
+                get cat state
+                set printf '%s\n' "{{ value }}" > state
+            }
+        }
+    "#;
+    let mut opts = options(1);
+    opts.mode = Mode::Diff;
+    let file = parse_str(source, dir.path()).unwrap();
+    let runner = Runner::new(&file, &opts);
+    runner.run(&["t".to_string()]);
+    let reports = runner.reports.lock().unwrap();
+    let step = &reports["t"].steps[0];
+    assert_eq!(step.label, "setting doc");
+    let diff = step.diff.as_ref().unwrap();
+    assert!(diff.contains(&"-b".to_string()) && diff.contains(&"+c".to_string()));
+    assert_eq!(run(source, dir.path(), &options(1), &[])["t"], Outcome::Ran);
+    assert_eq!(read(dir.path(), "state"), "a\nc\n");
+}

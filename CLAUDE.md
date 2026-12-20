@@ -24,7 +24,8 @@ idempotent. Its main use is setting up an Arch system from
   File encodings live here too.
 - `src/vars.rs`: `{{ name }}` templating, scopes, lazy `$( )` and prompt variables, how commands are spawned.
 - `src/secrets.rs`: `{{ secrets.name }}` from sops files, decrypted on first use; `ui::redact`
-  hides the values from everything printed (lines, spinners, diffs, errors).
+  hides the values from everything printed (lines, spinners, diffs, errors). A script that holds one
+  reaches its shell through the environment, not as an argument (`Ctx::script_arg`).
 - `src/exec/mod.rs`: task selection, the parallel scheduler (job slots, named locks,
   an RwLock so `interactive` tasks run alone), summaries. Modes: run, dry run (`-d`), diff (`-D`).
 - `src/exec/step.rs`: running steps: shell, files (content/mode/owner, diffs; `url` downloads with curl,
@@ -38,7 +39,8 @@ idempotent. Its main use is setting up an Arch system from
   records in the journal what `new` file, directory and line steps say, for what was written
   before the journal; writes only in `Mode::Run`.
 - `src/exec/journal.rs`: `--undo`'s record of each file before taskpod first wrote it (content and
-  everything `target::details` stats), lines, and each `setting`'s value, keyed by its `get` command.
+  everything `target::details` stats), lines, and each `setting`'s value, keyed by its `get` command
+  without its secrets (`setting_key`).
   Two SQLite databases (bundled `rusqlite`) on the target machine: `~/.local/state/taskpod/journal.db`,
   and `/var/lib/taskpod/journal.db` (root only) for root writes. Each is read through `target::read`
   once per run into an in-memory connection (`Ctx::journals`) and written back whole after each change
