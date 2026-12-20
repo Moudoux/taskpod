@@ -71,6 +71,17 @@ pub fn redact(text: &str) -> Cow<'_, str> {
     Cow::Owned(text)
 }
 
+/// `text` with spaces for its tabs. The live display counts a tab as one
+/// column and fills the line up to the terminal's width, so a line with one wraps where it doesn't expect it, and parts of
+/// the progress bar stay on the screen.
+fn without_tabs(text: &str) -> Cow<'_, str> {
+    if text.contains('\t') {
+        Cow::Owned(text.replace('\t', "    "))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// Set up output. `quiet` (for `--json`) prints nothing, uses no colors and never asks.
 pub fn init(verbose: bool, plain: bool, quiet: bool) {
     if quiet || std::env::var_os("NO_COLOR").is_some() {
@@ -125,6 +136,7 @@ impl Ui {
         }
         let text = redact(text.as_ref());
         if self.fancy {
+            let text = without_tabs(&text);
             // Lines wider than the terminal would be dropped by the live
             // display, so those are printed with it paused.
             let width = console::Term::stderr().size().1 as usize;
@@ -439,4 +451,15 @@ pub fn ok(text: &str) -> String {
 
 pub fn command(text: &str) -> String {
     format!("{} {text}", style("$").dim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_have_a_width_in_the_live_display() {
+        assert_eq!(without_tabs("\t\tx"), "        x");
+        assert_eq!(console::measure_text_width("\t\tx"), 3, "no longer needed?");
+    }
 }
