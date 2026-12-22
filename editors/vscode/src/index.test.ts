@@ -351,3 +351,29 @@ test("a subtask's parent isn't taken from its description", () => {
   const ref = parse(`${line}\n}\n`).refs[0];
   expect(ref).toMatchObject({ name: "hello", start: line.indexOf("hello") });
 });
+
+test("heredocs in run blocks aren't read for quotes and braces", () => {
+  const index = parse(`task a {
+    run {
+        cat <<EOF > x
+        it's }
+        EOF
+        cat <<'A' - <<-"B"
+        }
+        A
+        {
+        B
+        echo $((1 << n)) <<< "x"
+    }
+    inner
+}
+task b {
+    outer
+}
+`);
+  expect(index.tasks.map((t) => [t.name, t.endLine])).toEqual([
+    ["a", 13],
+    ["b", 16],
+  ]);
+  expect(index.refs.map((r) => r.name)).toEqual(["inner", "outer"]);
+});

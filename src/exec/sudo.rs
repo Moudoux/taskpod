@@ -83,7 +83,8 @@ pub fn mentions_sudo(script: &str) -> bool {
     }
     let mut code = String::with_capacity(script.len());
     let mut stack: Vec<In> = Vec::new();
-    let mut chars = script.chars().peekable();
+    let mut chars = script.chars();
+    let mut heredocs: Vec<String> = Vec::new();
     let mut word_start = true;
     while let Some(c) = chars.next() {
         let quoted = stack.last() == Some(&In::Double);
@@ -106,7 +107,23 @@ pub fn mentions_sudo(script: &str) -> bool {
                 }
                 code.push(' ');
             }
-            '$' if chars.peek() == Some(&'(') => {
+            // A heredoc's text has no quotes, but may be a script for `sh`.
+            '<' if !quoted && chars.as_str().starts_with('<') => {
+                let rest = &script[script.len() - chars.as_str().len() - 1..];
+                let (delimiter, len) = crate::parser::heredoc(rest);
+                heredocs.extend(delimiter);
+                chars = rest[len..].chars();
+                code.push(' ');
+            }
+            '\n' if !quoted && !heredocs.is_empty() => {
+                let rest = chars.as_str();
+                let len = crate::parser::heredoc_text(rest, &heredocs);
+                heredocs.clear();
+                code.push('\n');
+                code.push_str(&rest[..len]);
+                chars = rest[len..].chars();
+            }
+            '$' if chars.as_str().starts_with('(') => {
                 chars.next();
                 stack.push(In::Parens);
                 code.push(' ');
@@ -163,6 +180,9 @@ mod tests {
         assert!(super::mentions_sudo("# don't ask twice\nsudo b"));
         assert!(!super::mentions_sudo("true # sudo isn't needed\ntrue"));
         assert!(super::mentions_sudo("echo a#b && sudo b # it's"));
+        assert!(super::mentions_sudo("cat <<EOF\nit's\nEOF\nsudo b"));
+        assert!(super::mentions_sudo("sh <<EOF\nsudo b\nEOF"));
+        assert!(!super::mentions_sudo("cat <<EOF\nit's\nEOF\necho 'sudo'"));
         assert!(super::mentions_sudo("x=\"$(sudo cat /etc/x)\""));
         assert!(super::mentions_sudo("x=\"`sudo cat /etc/x`\""));
         assert!(super::mentions_sudo("x=\"$(echo \"a (b)\")\"; sudo b"));

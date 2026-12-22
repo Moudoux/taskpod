@@ -1535,14 +1535,16 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// A shell script ending at the matching `}`. Quotes and comments are
-    /// skipped when matching braces.
+    /// A shell script ending at the matching `}`. Quotes, comments and
+    /// heredocs are skipped when matching braces.
     fn raw_block(&mut self, open: usize) -> Result<String> {
         let bytes = self.src.as_bytes();
         let start = self.pos;
         let mut i = start;
         let mut depth = 0usize;
         let mut word_start = true;
+        // Heredocs whose text starts on the next line.
+        let mut heredocs: Vec<String> = Vec::new();
         let unclosed =
             |p: &Self, what: &str| p.error_at(open, format!("unclosed {what} in run block"));
         while i < bytes.len() {
@@ -1571,6 +1573,19 @@ impl<'s> Parser<'s> {
                     if i >= bytes.len() {
                         return Err(unclosed(self, "quote"));
                     }
+                }
+                b'<' if bytes[i..].starts_with(b"<<") => {
+                    let (delimiter, len) = heredoc(&self.src[i..]);
+                    heredocs.extend(delimiter);
+                    i += len;
+                    word_start = false;
+                    continue;
+                }
+                b'\n' if !heredocs.is_empty() => {
+                    i += 1 + heredoc_text(&self.src[i + 1..], &heredocs);
+                    heredocs.clear();
+                    word_start = true;
+                    continue;
                 }
                 b'#' if word_start => {
                     while i < bytes.len() && bytes[i] != b'\n' {
@@ -1802,6 +1817,59 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
+/// What `text`, which starts with `<<`, is: the delimiter of the heredoc it
+/// starts, without quotes (`None` for a `<<<` string), and its length.
+pub(crate) fn heredoc(text: &str) -> (Option<String>, usize) {
+    if text.starts_with("<<<") {
+        return (None, 3);
+    }
+    let rest = text[2..].strip_prefix('-').unwrap_or(&text[2..]);
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let mut delimiter = String::new();
+    let mut quote = None;
+    let mut end = rest.len();
+    for (i, c) in rest.char_indices() {
+        match quote {
+            _ if c == '\n' => {
+                end = i;
+                break;
+            }
+            Some(q) if c == q => quote = None,
+            Some(_) => delimiter.push(c),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '\\' => {}
+            None if c.is_whitespace() || ";&|<>()".contains(c) => {
+                end = i;
+                break;
+            }
+            None => delimiter.push(c),
+        }
+    }
+    if delimiter.is_empty() || quote.is_some() {
+        return (None, 2);
+    }
+    (Some(delimiter), text.len() - rest.len() + end)
+}
+
+/// The length of the heredocs at the start of `text`, one after the other,
+/// with the lines that end them. The delimiter may be indented, like the
+/// block around it. One that never ends isn't a heredoc (`$((1 << n))`).
+pub(crate) fn heredoc_text(text: &str, delimiters: &[String]) -> usize {
+    let mut len = 0;
+    for delimiter in delimiters {
+        let mut end = len;
+        let found = text[len..].split_inclusive('\n').any(|line| {
+            end += line.len();
+            line.trim() == delimiter
+        });
+        if !found {
+            break;
+        }
+        len = end;
+    }
+    len
+}
+
 /// Content of a `"""` string. A leading newline is dropped, and when the
 /// closing `"""` is on its own line, its indentation is removed from every line.
 fn triple_quoted(raw: &str) -> String {
@@ -1962,6 +2030,32 @@ mod tests {
             Ok(_) => panic!("expected an error"),
             Err(e) => format!("{e:#}"),
         }
+    }
+
+    #[test]
+    fn heredocs_in_run_blocks() {
+        let script = |body: &str| {
+            let file = parse(&format!("task t {{\n run {{\n{body} }}\n run true\n}}\n"));
+            let steps = &file.tasks["t"].body.steps;
+            assert_eq!(steps.len(), 2, "{body}");
+            match &steps[0] {
+                Step::Run(script) => script.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            script("  cat <<EOF\n  it's } \"\n  EOF\n  echo '}'\n"),
+            "cat <<EOF\nit's } \"\nEOF\necho '}'"
+        );
+        // Quoted delimiters, tabs, two at once, and more after it on the line.
+        script("  cat <<'E F' | tr a b\n  it's\n  E F\n");
+        script("  cat <<-\\EOF\n\t\tit's\n\t\tEOF\n");
+        script("  cat <<A - <<\"B\" \\\n   > x\n  it's\n  A\n  {\n  B\n");
+        script("  cat <<EOF\r\n  it's\r\n  EOF\r\n");
+        // Not heredocs.
+        script("  cat <<< EOF\n  echo '}'\n");
+        script("  echo $((1 << n))\n  { echo '}'; }\n");
+        script("  echo '<<EOF' # <<EOF\n  echo '}'\n");
     }
 
     #[test]

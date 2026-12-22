@@ -153,8 +153,14 @@ function strings(line: string): { value: string; start: number; end: number }[] 
   return found;
 }
 
-/** Count `{` minus `}` outside quotes and comments, for raw shell blocks. */
-function braceDelta(line: string): number {
+/** A heredoc's start, `<<EOF`, `<<-EOF` or `<<'EOF'`, or a `<<<` string, which isn't one. */
+const HEREDOC = /^<<(?:<|-?[ \t]*(?:'([^']+)'|"([^"]+)"|\\?([^\s;&|<>()'"\\]+)))/;
+
+/**
+ * Count `{` minus `}` outside quotes and comments, for raw shell blocks. The
+ * delimiters of heredocs the line starts are added to `heredocs`.
+ */
+function braceDelta(line: string, heredocs: string[]): number {
   let delta = 0;
   let quote: string | undefined;
   for (let i = 0; i < line.length; i++) {
@@ -168,6 +174,11 @@ function braceDelta(line: string): number {
       quote = c;
     } else if (c === "#" && (i === 0 || /[\s;&|(]/.test(line[i - 1]))) {
       break;
+    } else if (c === "<" && line[i + 1] === "<") {
+      const m = line.slice(i).match(HEREDOC);
+      const delimiter = m?.[1] ?? m?.[2] ?? m?.[3];
+      if (delimiter) heredocs.push(delimiter);
+      i += (m?.[0].length ?? 2) - 1;
     } else if (c === "{") {
       delta++;
     } else if (c === "}") {
@@ -182,6 +193,7 @@ export function parse(text: string): Index {
   const lines = text.split(/\r?\n/);
   const stack: Frame[] = [];
   let shellDepth = 0; // inside `run {` while > 0
+  let heredocs: string[] = []; // delimiters of the heredocs still to end in it
   let inTriple = false;
   let continued = false; // the previous line ended with `\`
   let statement = ""; // the keyword of the last statement, for lines that go on with it
@@ -219,7 +231,13 @@ export function parse(text: string): Index {
     if (shellDepth > 0) {
       index.lines.push(info("shell"));
       varRefs(raw, number);
-      shellDepth += braceDelta(raw);
+      if (heredocs.length) {
+        if (raw.trim() === heredocs[0]) heredocs.shift();
+        return;
+      }
+      shellDepth += braceDelta(raw, heredocs);
+      // One that never ends isn't a heredoc: `$((1 << n))`.
+      if (heredocs.length) heredocs = heredocs.filter((d) => lines.slice(number + 1).some((l) => l.trim() === d));
       return;
     }
     const line = stripComment(raw);
