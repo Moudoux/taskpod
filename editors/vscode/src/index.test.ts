@@ -308,3 +308,46 @@ task t {
   expect(index.paths.map((p) => [p.path, p.kind])).toEqual([["/etc/pacman.conf", "target"]]);
   expect(index.tasks[0].endLine).toBe(12);
 });
+
+test("statements that go on on later lines still open their block", () => {
+  const index = parse(`task a {
+    if test -d /x \\
+        && test -d /y {
+        run true
+    }
+    setting x = """
+        one
+        """ {
+        get cat x
+        set tee x
+    }
+    file "/z" mode 600 \\
+        """
+        }
+        """
+    run echo a \\
+        {
+    run echo b\\\\
+    pkg one \\
+        two {
+        three
+    }
+    inner
+}
+task b {
+    outer
+}
+`);
+  expect(index.tasks.map((t) => [t.name, t.endLine])).toEqual([
+    ["a", 23],
+    ["b", 26],
+  ]);
+  expect(index.refs.filter((r) => r.kind === "template").map((r) => r.name)).toEqual(["pkg", "inner", "outer"]);
+  expect(index.lines[22]).toMatchObject({ owner: "a" });
+});
+
+test("a subtask's parent isn't taken from its description", () => {
+  const line = 'subtask world of hello "after hello" {';
+  const ref = parse(`${line}\n}\n`).refs[0];
+  expect(ref).toMatchObject({ name: "hello", start: line.indexOf("hello") });
+});

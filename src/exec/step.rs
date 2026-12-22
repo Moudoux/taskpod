@@ -15,7 +15,7 @@ use crate::ui::{self, TaskLine, ui};
 use crate::vars::{Ctx, Scope, Vars, expand_tilde};
 use anyhow::{Context, Result, anyhow, bail};
 use console::style;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -84,6 +84,8 @@ pub(crate) struct TaskRun<'r> {
     terminal: usize,
     /// How many of the blocks running now say `keep`: undo leaves their files.
     keeping: usize,
+    /// The locks the blocks running now hold.
+    held: Vec<&'r str>,
     /// The files and directories the steps had so far, for the journal.
     written: Vec<journal::Written>,
     /// Paths the journal no longer has to know as this task's.
@@ -104,6 +106,7 @@ impl<'r> TaskRun<'r> {
             subtasks_owed: false,
             terminal: 0,
             keeping: 0,
+            held: Vec::new(),
             written: Vec::new(),
             unwritten: Vec::new(),
             line: None,
@@ -392,10 +395,12 @@ impl<'r> TaskRun<'r> {
         steps: fn(&mut Self, &'r Block, &Scope, usize) -> Result<()>,
     ) -> Result<()> {
         let mut _locks: Vec<MutexGuard<'r, ()>> = Vec::new();
+        let held = self.held.len();
         if !self.checking() {
-            for name in &block.locks {
+            for name in self.locks_to_take(block) {
                 self.status(&format!("waiting for lock {name}"));
                 _locks.push(self.lock(name));
+                self.held.push(name);
             }
             if block.sudo {
                 sudo::ensure(&self.task.name, &self.runner.file.ctx)?;
@@ -407,7 +412,26 @@ impl<'r> TaskRun<'r> {
         let result = steps(self, block, scope, depth);
         self.terminal -= usize::from(terminal);
         self.keeping -= usize::from(block.keep);
+        self.held.truncate(held);
         result
+    }
+
+    /// The locks to take on the way into a block, in order: its own, without
+    /// the ones a block around it holds. Every task takes locks in the order
+    /// of their names, so two never wait for each other: one that a block
+    /// further in needs, but that comes before one of these, is taken now.
+    fn locks_to_take(&self, block: &'r Block) -> BTreeSet<&'r str> {
+        let mut names: BTreeSet<&str> = block.locks.iter().map(String::as_str).collect();
+        names.retain(|name| !self.held.contains(name));
+        if let Some(last) = names.last().copied() {
+            let inner = self.runner.file.inner_locks(block);
+            names.extend(
+                inner
+                    .into_iter()
+                    .filter(|name| *name < last && !self.held.contains(name)),
+            );
+        }
+        names
     }
 
     fn block_steps(&mut self, block: &'r Block, scope: &Scope, depth: usize) -> Result<()> {
@@ -762,6 +786,10 @@ impl<'r> TaskRun<'r> {
                 let current = target::read(ctx, &self.task.name, &path, as_root)?;
                 let bytes = match &current {
                     Current::Content(bytes) if sha256_hex(bytes) == sha256 => bytes.clone(),
+                    // Undo only needs to know if it's still the download.
+                    _ if self.runner.opts.undo => {
+                        return self.undo_file(file, depth, &path, None, owner.as_deref());
+                    }
                     _ => download(&scope.expand(url)?, &sha256)
                         .with_context(|| format!("file {shown}"))?,
                 };
@@ -780,7 +808,7 @@ impl<'r> TaskRun<'r> {
             return self.pull_file(file, scope, depth, &path, &content, mode, owner.as_deref());
         }
         if self.runner.opts.undo {
-            return self.undo_file(file, depth, &path, &content, owner.as_deref());
+            return self.undo_file(file, depth, &path, Some(&content), owner.as_deref());
         }
 
         let current = match read {
@@ -1813,7 +1841,8 @@ impl<'r> TaskRun<'r> {
         if self.runner.opts.pull {
             return Ok(());
         }
-        let wanted = scope.expand(&setting.value)?;
+        // What `get` prints is trimmed, so a `"""` value's last newline is too.
+        let wanted = scope.expand(&setting.value)?.trim().to_string();
         let get = scope.expand(&setting.get)?;
         let label = match &setting.name {
             Some(name) => format!("setting {}", scope.expand(name)?),
@@ -1924,7 +1953,8 @@ impl<'r> TaskRun<'r> {
             .default
             .as_deref()
             .map(|d| scope.expand(d))
-            .transpose()?;
+            .transpose()?
+            .map(|d| d.trim().to_string());
         let Some(old) = recorded.or(default) else {
             if current.as_deref() == Ok(wanted) {
                 let text = format!(
@@ -2043,13 +2073,14 @@ impl<'r> TaskRun<'r> {
     }
 
     /// Put a file back as it was before taskpod wrote it, from the journal, or
-    /// delete it if the step says taskpod created it.
+    /// delete it if the step says taskpod created it. `content` is what the step
+    /// writes; `None` for a download that isn't what's there.
     fn undo_file(
         &mut self,
         file: &FileStep,
         depth: usize,
         path: &Path,
-        content: &[u8],
+        content: Option<&[u8]>,
         owner: Option<&str>,
     ) -> Result<()> {
         let ctx = &self.runner.file.ctx;
@@ -2114,7 +2145,7 @@ impl<'r> TaskRun<'r> {
             }
             _ => {}
         }
-        let edited = current.as_deref().is_some_and(|c| c != content);
+        let edited = current.is_some() && current.as_deref() != content;
         let what = match &previous {
             Some(Previous::Missing) => "delete it, taskpod created it".to_string(),
             Some(Previous::File { mode, .. }) => {
@@ -2136,7 +2167,7 @@ impl<'r> TaskRun<'r> {
                     && old != now
                 {
                     // What was there before may hold anything: hide it for files with secrets.
-                    let text = String::from_utf8_lossy(content);
+                    let text = String::from_utf8_lossy(content.unwrap_or_default());
                     if ui::redact(&text) != text {
                         let note = "the old content is hidden, this file holds secrets";
                         self.record(depth + 1, StepKind::Note, note);

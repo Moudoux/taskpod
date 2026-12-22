@@ -3456,3 +3456,152 @@ fn settings_with_several_lines_show_a_diff() {
     assert_eq!(run(source, dir.path(), &options(1), &[])["t"], Outcome::Ran);
     assert_eq!(read(dir.path(), "state"), "a\nc\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn locks_never_wait_for_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    // A lock the task has already, given twice, and two tasks that would
+    // take the same two locks in opposite orders.
+    let source = r#"
+        template with-a lock a {
+            run sleep 0.2; echo a >> log
+        }
+        template with-b lock b {
+            run sleep 0.2; echo b >> log
+        }
+        task same lock a a {
+            lock a
+            with-a
+        }
+        task ab lock a {
+            run sleep 0.2
+            with-b
+        }
+        task ba lock b {
+            run sleep 0.2
+            with-a
+        }
+    "#;
+    let outcomes = run(source, dir.path(), &options(4), &[]);
+    assert!(
+        outcomes.values().all(|o| *o == Outcome::Ran),
+        "{outcomes:?}"
+    );
+    assert_eq!(read(dir.path(), "log").lines().count(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_files_are_updated_and_undone() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f");
+    let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    std::fs::write(&path, "old\n").unwrap();
+    set_modified(&path, 1_000_000_000, 0);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let source = |text: &str| format!("task t {{\n file \"f\" mode 400 \"{text}\\n\"\n}}\n");
+    for text in ["one", "two"] {
+        let outcomes = run(&source(text), dir.path(), &options(1), &[]);
+        assert_eq!(outcomes["t"], Outcome::Ran);
+        assert_eq!(read(dir.path(), "f"), format!("{text}\n"));
+        assert_eq!(mode(), 0o400);
+    }
+    let outcomes = undo(&source("two"), dir.path(), Mode::Run, &[]);
+    assert_eq!(outcomes["t"], Outcome::Ran);
+    assert_eq!(read(dir.path(), "f"), "old\n");
+    assert_eq!(mode(), 0o444);
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let since = modified.duration_since(std::time::UNIX_EPOCH).unwrap();
+    assert_eq!(since.as_secs(), 1_000_000_000);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_files_are_updated_over_ssh() {
+    let dir = tempfile::tempdir().unwrap();
+    let (remote, home) = fake_remote(dir.path());
+    for text in ["one", "two"] {
+        let source = format!("task t {{\n file \"~/f\" mode 400 \"{text}\\n\"\n}}\n");
+        let mut file = parse_str(&source, dir.path()).unwrap();
+        file.ctx.remote = Some(remote.clone());
+        let opts = options(1);
+        let outcomes = Runner::new(&file, &opts).run(&["t".to_string()]);
+        assert_eq!(outcomes[0].1, Outcome::Ran);
+        assert_eq!(read(&home, "f"), format!("{text}\n"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn undoing_a_download_doesnt_download_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("from");
+    std::fs::write(&from, "hi\n").unwrap();
+    let source = format!(
+        "task t {{\n file \"f\" url \"file://{}\" sha256 \"{}\"\n}}\n",
+        from.display(),
+        step::sha256_hex(b"hi\n")
+    );
+    // Written the way a download would be, without needing curl here.
+    std::fs::write(dir.path().join("f"), "edited\n").unwrap();
+    std::fs::remove_file(&from).unwrap();
+    let ctx = crate::vars::Ctx::new(dir.path().to_path_buf());
+    let path = dir.path().join("f");
+    journal::record(&ctx, "t", &path, false, &journal::Previous::Missing).unwrap();
+    let outcomes = undo(&source, dir.path(), Mode::DryRun, &[]);
+    assert_eq!(outcomes["t"], Outcome::Ran);
+    std::fs::remove_file(&path).unwrap();
+    let outcomes = undo(&source, dir.path(), Mode::Run, &[]);
+    assert_eq!(outcomes["t"], Outcome::UpToDate);
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_compare_trimmed_values() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("val"), "old\n").unwrap();
+    let source = r#"
+        task t {
+            setting x = """
+                a
+                b
+                """ {
+                get cat val
+                set printf '%s' '{{ value }}' > val
+            }
+        }
+    "#;
+    let outcomes = run(source, dir.path(), &options(1), &[]);
+    assert_eq!(outcomes["t"], Outcome::Ran);
+    let outcomes = run(source, dir.path(), &options(1), &[]);
+    assert_eq!(outcomes["t"], Outcome::UpToDate);
+    let outcomes = undo(source, dir.path(), Mode::Run, &[]);
+    assert_eq!(outcomes["t"], Outcome::Ran);
+    assert_eq!(read(dir.path(), "val"), "old");
+}
+
+#[test]
+fn adopts_in_subtasks() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f"), "x\n").unwrap();
+    let source = "task p {\n run true\n}\nsubtask s of p {\n file \"f\" new \"x\\n\"\n}\n";
+    let opts = Options {
+        adopt: true,
+        ..options(1)
+    };
+    let outcomes = run(source, dir.path(), &opts, &[]);
+    assert_eq!(outcomes["p"], Outcome::UpToDate);
+    assert_eq!(outcomes["s"], Outcome::Ran);
+    let outcomes = run(source, dir.path(), &opts, &[]);
+    assert_eq!(outcomes["s"], Outcome::UpToDate);
+}
+
+#[test]
+fn utf16_needs_its_byte_order_mark() {
+    assert_eq!(Encoding::Utf16Le.decode(b"abcd"), None);
+    assert_eq!(Encoding::Utf16Be.decode(&[0xFF, 0xFE, b'a', 0]), None);
+    let bytes = Encoding::Utf16Be.encode("a").unwrap();
+    assert_eq!(Encoding::Utf16Be.decode(&bytes).as_deref(), Some("a"));
+}

@@ -1027,13 +1027,20 @@ impl<'s> Parser<'s> {
         while i < bytes.len() {
             let c = bytes[i];
             match (quote, c) {
+                // A `\` before the line's end continues it, also in quotes.
+                (_, b'\\') if bytes[i + 1..].starts_with(b"\r\n") => i += 2,
+                (_, b'\\') if bytes.get(i + 1) == Some(&b'\n') => i += 1,
+                // In single quotes it's only a character.
+                (Some(b'\''), b'\\') => {}
                 (_, b'\\') => i += 1,
                 (Some(q), _) if c == q => quote = None,
                 (Some(_), _) => {}
                 (None, b'\'' | b'"') => quote = Some(c),
                 (None, b'(') => depth += 1,
                 (None, b')') if depth == 0 => {
-                    let command = self.src[start + 2..i].replace("\\\n", " ");
+                    let command = self.src[start + 2..i]
+                        .replace("\\\r\n", " ")
+                        .replace("\\\n", " ");
                     self.pos = i + 1;
                     return Ok(command.trim().to_string());
                 }
@@ -1512,7 +1519,9 @@ impl<'s> Parser<'s> {
             let rest = self.rest();
             let end = rest.find('\n').unwrap_or(rest.len());
             let line = rest[..end].trim_end_matches('\r');
-            if let Some(continued) = line.strip_suffix('\\') {
+            // An escaped one (`\\`) is the command's, not a continuation.
+            let backslashes = line.len() - line.trim_end_matches('\\').len();
+            if let Some(continued) = line.strip_suffix('\\').filter(|_| backslashes % 2 == 1) {
                 out.push_str(continued.trim_end());
                 out.push(' ');
                 // A `\` on the last line of the file has no newline after it.
@@ -1953,6 +1962,25 @@ mod tests {
             Ok(_) => panic!("expected an error"),
             Err(e) => format!("{e:#}"),
         }
+    }
+
+    #[test]
+    fn backslashes_in_commands() {
+        let shell = |source: &str| match parse(source).vars.get("q") {
+            Some(Var::Shell(command, _)) => command.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(shell("let q = $(tr '\\' /)\n"), "tr '\\' /");
+        assert_eq!(shell("let q = $(echo \"\\\")\")\n"), "echo \"\\\")\"");
+        for end in ["\n", "\r\n"] {
+            let source = format!("let q = $(echo a \\{end}b '\\{end}c'){end}");
+            assert_eq!(shell(&source), "echo a  b ' c'");
+        }
+        // An escaped backslash at the end of a line doesn't continue it.
+        let file = parse("task t {\n run echo a\\\\\n run echo b \\\n  c\n}\n");
+        let steps = &file.tasks["t"].body.steps;
+        assert!(matches!(&steps[0], Step::Run(s) if s == "echo a\\\\"));
+        assert!(matches!(&steps[1], Step::Run(s) if s == "echo b c"));
     }
 
     #[test]

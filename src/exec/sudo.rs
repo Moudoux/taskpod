@@ -70,33 +70,82 @@ fn sudo(args: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Whether a script calls sudo. Quoted text, like `echo "run sudo x"`, doesn't count.
+/// Whether a script calls sudo. Quoted text, like `echo "run sudo x"`, and
+/// comments don't count, but a `$( )` in double quotes does.
 pub fn mentions_sudo(script: &str) -> bool {
-    let mut unquoted = String::with_capacity(script.len());
-    let mut quote = None;
-    let mut escaped = false;
-    for c in script.chars() {
-        match quote {
-            // Outside quotes the character stands for itself: `\sudo` runs sudo.
-            None if escaped => {
-                escaped = false;
-                unquoted.push(c);
+    /// What the text being read is in, innermost last.
+    #[derive(PartialEq)]
+    enum In {
+        Double,
+        /// `$( )`, or parentheses in one.
+        Parens,
+        Backticks,
+    }
+    let mut code = String::with_capacity(script.len());
+    let mut stack: Vec<In> = Vec::new();
+    let mut chars = script.chars().peekable();
+    let mut word_start = true;
+    while let Some(c) = chars.next() {
+        let quoted = stack.last() == Some(&In::Double);
+        let starts_word = std::mem::replace(
+            &mut word_start,
+            !quoted && (c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(')),
+        );
+        match c {
+            // Outside quotes the character stands for itself: `\sudo` runs
+            // sudo, and `it\'s` has no quote in it.
+            '\\' => {
+                let escaped = chars.next();
+                code.extend(escaped.filter(|_| !quoted));
             }
-            _ if escaped => escaped = false,
-            Some(q) if c == q => quote = None,
-            Some('"') if c == '\\' => escaped = true,
-            Some(_) => {}
-            // `it\'s` has no quote in it.
-            None if c == '\\' => escaped = true,
-            None if c == '\'' || c == '"' => {
-                quote = Some(c);
-                unquoted.push(' ');
+            '"' => {
+                if quoted {
+                    stack.pop();
+                } else {
+                    stack.push(In::Double);
+                }
+                code.push(' ');
             }
-            None => unquoted.push(c),
+            '$' if chars.peek() == Some(&'(') => {
+                chars.next();
+                stack.push(In::Parens);
+                code.push(' ');
+                word_start = true;
+            }
+            '`' => {
+                if stack.last() == Some(&In::Backticks) {
+                    stack.pop();
+                } else {
+                    stack.push(In::Backticks);
+                    word_start = true;
+                }
+                code.push(' ');
+            }
+            _ if quoted => {}
+            '\'' => {
+                chars.by_ref().find(|c| *c == '\'');
+                code.push(' ');
+            }
+            // An apostrophe in a comment isn't a quote.
+            '#' if starts_word => {
+                chars.by_ref().find(|c| *c == '\n');
+                word_start = true;
+                code.push(' ');
+            }
+            '(' if !stack.is_empty() => {
+                stack.push(In::Parens);
+                code.push(c);
+            }
+            ')' => {
+                if stack.last() == Some(&In::Parens) {
+                    stack.pop();
+                }
+                code.push(c);
+            }
+            c => code.push(c),
         }
     }
-    unquoted
-        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+    code.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
         .any(|word| word == "sudo")
 }
 
@@ -111,5 +160,12 @@ mod tests {
         assert!(super::mentions_sudo("echo \"a\\\"\" && sudo b"));
         assert!(super::mentions_sudo("echo it\\'s && sudo b"));
         assert!(super::mentions_sudo("\\sudo b"));
+        assert!(super::mentions_sudo("# don't ask twice\nsudo b"));
+        assert!(!super::mentions_sudo("true # sudo isn't needed\ntrue"));
+        assert!(super::mentions_sudo("echo a#b && sudo b # it's"));
+        assert!(super::mentions_sudo("x=\"$(sudo cat /etc/x)\""));
+        assert!(super::mentions_sudo("x=\"`sudo cat /etc/x`\""));
+        assert!(super::mentions_sudo("x=\"$(echo \"a (b)\")\"; sudo b"));
+        assert!(!super::mentions_sudo("x=\"$(echo \"sudo\") sudo\""));
     }
 }

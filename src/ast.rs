@@ -588,7 +588,12 @@ impl Encoding {
             }
             Encoding::Latin1 => Some(bytes.iter().map(|&b| b as char).collect()),
             Encoding::Utf16Le | Encoding::Utf16Be => {
-                let bytes = bytes.get(2..)?;
+                // Without its byte order mark it's in another encoding.
+                let bytes = bytes.strip_prefix(if self == Encoding::Utf16Le {
+                    &[0xFF, 0xFE]
+                } else {
+                    &[0xFE, 0xFF]
+                })?;
                 if bytes.len() % 2 != 0 {
                     return None;
                 }
@@ -849,6 +854,20 @@ impl TaskFile {
                 .otherwise
                 .as_deref()
                 .is_some_and(|b| self.block_has_changed(b))
+    }
+
+    /// The locks taken inside `block`: by its inline blocks and the templates it calls.
+    pub fn inner_locks<'a>(&'a self, block: &'a Block) -> BTreeSet<&'a str> {
+        let called = block.steps.iter().filter_map(|step| match step {
+            Step::Call { template, .. } => Some(&self.templates[template].body),
+            _ => None,
+        });
+        let mut names = BTreeSet::new();
+        for inner in block.inner_blocks().chain(called) {
+            names.extend(inner.locks.iter().map(String::as_str));
+            names.extend(self.inner_locks(inner));
+        }
+        names
     }
 
     /// Names of every lock used anywhere in the file.

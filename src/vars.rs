@@ -52,6 +52,25 @@ impl Var {
             Var::Tmp(_) => Var::Tmp(Cache::default()),
         }
     }
+
+    /// The texts whose `{{ }}` are filled in to work it out.
+    fn texts(&self) -> Vec<&str> {
+        match self {
+            Var::Literal(_) | Var::Tmp(_) => Vec::new(),
+            Var::Template(text) | Var::Shell(text, _) => vec![text],
+            Var::Prompt(prompt, _) => match prompt {
+                Prompt::Confirm(question) => vec![question],
+                Prompt::Choose(question, options) => std::iter::once(question)
+                    .chain(options)
+                    .map(String::as_str)
+                    .collect(),
+                Prompt::Input(question, default) => std::iter::once(question)
+                    .chain(default)
+                    .map(String::as_str)
+                    .collect(),
+            },
+        }
+    }
 }
 
 /// Variables with `{{ tmp }}` for a task or a template call, unless the task
@@ -624,16 +643,12 @@ impl<'a> Scope<'a> {
             }
             return self.ctx.secrets.get(secret).map_err(|e| anyhow!(e));
         }
-        let mut scope = Some(self);
-        while let Some(current) = scope {
-            if let Some(var) = current.vars.get(name) {
-                let scope = Scope {
-                    known: self.known,
-                    ..*current
-                };
-                return scope.resolve(name, var, depth);
-            }
-            scope = current.parent;
+        if let Some((scope, var)) = self.find(name) {
+            let scope = Scope {
+                known: self.known,
+                ..*scope
+            };
+            return scope.resolve(name, var, depth);
         }
         let builtin = match name {
             "pwd" => std::env::current_dir()
@@ -654,7 +669,50 @@ impl<'a> Scope<'a> {
         bail!("unknown variable '{name}'")
     }
 
+    /// The variable called `name`, and the scope that defines it.
+    fn find(&self, name: &str) -> Option<(&Scope<'a>, &'a Var)> {
+        let mut scope = Some(self);
+        while let Some(current) = scope {
+            if let Some(var) = current.vars.get(name) {
+                return Some((current, var));
+            }
+            scope = current.parent;
+        }
+        None
+    }
+
+    /// Whether working out `var` would need a variable that's in `path`, the
+    /// ones being worked out. `done` are the ones known not to.
+    fn is_cyclic(&self, var: &Var, path: &mut Vec<*const Var>, done: &mut Vec<*const Var>) -> bool {
+        let this = std::ptr::from_ref(var);
+        if path.contains(&this) {
+            return true;
+        }
+        if done.contains(&this) {
+            return false;
+        }
+        path.push(this);
+        let cyclic = var
+            .texts()
+            .into_iter()
+            .flat_map(references)
+            .filter_map(|name| self.find(name))
+            .any(|(scope, var)| scope.is_cyclic(var, path, done));
+        path.pop();
+        done.push(this);
+        cyclic
+    }
+
     fn resolve(&self, name: &str, var: &Var, depth: usize) -> Result<String> {
+        // Before working out a lazy value: one that needs itself would wait
+        // for its own cache forever.
+        if let Var::Shell(_, cache) | Var::Prompt(_, cache) = var
+            && !self.known
+            && cache.get().is_none()
+            && self.is_cyclic(var, &mut Vec::new(), &mut Vec::new())
+        {
+            bail!("variable '{name}' is defined in terms of itself");
+        }
         match var {
             Var::Shell(_, cache) | Var::Prompt(_, cache) | Var::Tmp(cache) if self.known => cache
                 .get()
@@ -716,21 +774,23 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// Whether `text` uses `{{ name }}` (not escaped as `\{{`).
-pub fn mentions(text: &str, name: &str) -> bool {
+/// The names `text` uses as `{{ name }}` (not escaped as `\{{`).
+fn references(text: &str) -> Vec<&str> {
+    let mut names = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("{{") {
-        let escaped = rest[..start].ends_with('\\');
         let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else {
-            return false;
-        };
-        if !escaped && after[..end].trim() == name {
-            return true;
+        if rest[..start].ends_with('\\') {
+            rest = after;
+            continue;
         }
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        names.push(after[..end].trim());
         rest = &after[end + 2..];
     }
-    false
+    names
 }
 
 pub fn is_var_char(c: char) -> bool {
@@ -790,6 +850,16 @@ mod tests {
         vars.set("a", Var::Template("{{ b }}".into()));
         vars.set("b", Var::Template("{{ a }}".into()));
         assert!(Scope::root(&vars, &ctx).expand("{{ a }}").is_err());
+        // Lazy ones too, which would wait for themselves.
+        for name in ["c", "d"] {
+            let mut vars = Vars::default();
+            vars.set("c", Var::Shell("echo {{ d }}".into(), Cache::default()));
+            vars.set("d", Var::Template(r"\{{ {{ c }}".into()));
+            let error = Scope::root(&vars, &ctx)
+                .expand(&format!("{{{{ {name} }}}}"))
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("in terms of itself"));
+        }
     }
 
     #[test]

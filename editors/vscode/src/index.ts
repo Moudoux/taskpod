@@ -81,6 +81,9 @@ const WORD = new RegExp(NAME, "gu");
 const INTERPOLATION = /(?<!\\)\{\{\s*([\p{L}\p{N}_.\-/]+)\s*\}\}/gu;
 const STRING = /"((?:[^"\\]|\\.)*)"|'([^']*)'/g;
 
+/** Statements whose rest is a shell command, as written. */
+const SHELL = new Set(["run", "undo", "get", "set"]);
+
 interface Frame {
   /** `args`: a call block or `lines` block, whose lines are a call's words or line steps. */
   kind: "task" | "template" | "block" | "args";
@@ -89,6 +92,9 @@ interface Frame {
   task?: TaskDef;
   template?: TemplateDef;
 }
+
+/** Whether a line goes on on the next one: it ends with a `\\`, not an escaped one. */
+const continues = (line: string) => /(?:^|[^\\])(?:\\\\)*\\$/.test(line);
 
 /** Strip a trailing ` # comment` that isn't inside quotes. */
 function stripComment(line: string): string {
@@ -178,8 +184,16 @@ export function parse(text: string): Index {
   let shellDepth = 0; // inside `run {` while > 0
   let inTriple = false;
   let continued = false; // the previous line ended with `\`
+  let statement = ""; // the keyword of the last statement, for lines that go on with it
 
   const top = () => stack[stack.length - 1];
+  // The `{` of a statement that started on an earlier line.
+  const openLate = () => {
+    if (!stack.length || !statement) return;
+    const block = ["if", "unless", "ask", "changed", "setting"].includes(statement);
+    if (!block && statement !== "lines" && KEYWORDS[statement]) return;
+    stack.push({ kind: block ? "block" : "args", owner: top()?.owner, ownerKind: top()?.ownerKind });
+  };
   const info = (context: Context): LineInfo => ({ context, owner: top()?.owner, ownerKind: top()?.ownerKind });
   const varRefs = (line: string, number: number) => {
     for (const m of line.matchAll(INTERPOLATION)) {
@@ -192,7 +206,14 @@ export function parse(text: string): Index {
     if (inTriple) {
       index.lines.push(info("string"));
       varRefs(raw, number);
-      if (raw.includes('"""')) inTriple = false;
+      const close = raw.indexOf('"""');
+      if (close >= 0) {
+        inTriple = false;
+        // What follows it is still the statement's: `""" {` in a setting.
+        const tail = stripComment(raw.slice(close + 3)).trim();
+        continued = continues(tail);
+        if (tail.endsWith("{")) openLate();
+      }
       return;
     }
     if (shellDepth > 0) {
@@ -205,7 +226,7 @@ export function parse(text: string): Index {
     const trimmed = line.trim();
     index.lines.push(info(stack.length ? "body" : "top"));
     const isContinuation = continued;
-    continued = trimmed.endsWith("\\");
+    continued = continues(trimmed);
     if (!trimmed) return;
     varRefs(line, number);
     if (isContinuation) {
@@ -215,8 +236,11 @@ export function parse(text: string): Index {
           top()?.task?.needs.push(m[0]);
         }
       }
+      if (statement && !SHELL.has(statement) && (line.match(/"""/g)?.length ?? 0) % 2 === 1) inTriple = true;
+      else if (trimmed.endsWith("{")) openLate();
       return;
     }
+    statement = "";
     if ((line.match(/"""/g)?.length ?? 0) % 2 === 1) inTriple = true;
 
     // `} else {` closes a block and opens the next one.
@@ -256,7 +280,7 @@ export function parse(text: string): Index {
         };
         index.tasks.push(task);
         if (parent) {
-          const parentStart = line.lastIndexOf(parent);
+          const parentStart = whole.length - parent.length;
           index.refs.push({ name: parent, kind: "task", line: number, start: parentStart, end: parentStart + parent.length });
         }
         stack.push({ kind: "task", owner: name, ownerKind: "task", task });
@@ -308,6 +332,8 @@ export function parse(text: string): Index {
 
     const keyword = trimmed.match(/^[\p{L}\p{N}_.+-]+/u)?.[0] ?? "";
     const rest = trimmed.slice(keyword.length);
+    // `changed run <command>` is shell to its end.
+    statement = keyword === "changed" && /^\s+run\b/.test(rest) ? "run" : keyword;
     const frame = top();
     switch (keyword) {
       case "include":

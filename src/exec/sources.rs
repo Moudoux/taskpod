@@ -5,7 +5,10 @@
 //! Only the file is read, like `--graph`: `{{ }}` paths are shown as
 //! written, and secrets by name, without decrypting anything.
 
-use crate::ast::{Block, DeclarationKind, FileSource, Guard, Step, Task, TaskFile};
+use crate::ast::{
+    Block, DeclarationKind, FileSource, Guard, LinePlace, Step, Task, TaskFile, Template,
+    split_call,
+};
 use crate::vars::{Var, Vars, expand_tilde};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
@@ -200,7 +203,11 @@ impl<'a> Sources<'a> {
                     }
                 }
                 Step::Setting(setting) => {
-                    for text in [&setting.value, &setting.get, &setting.set] {
+                    let texts = [&setting.value, &setting.get, &setting.set]
+                        .into_iter()
+                        .chain(&setting.name)
+                        .chain(&setting.default);
+                    for text in texts {
                         found.scan(text, layers);
                     }
                 }
@@ -233,10 +240,14 @@ impl<'a> Sources<'a> {
                     }
                 }
                 Step::Line(line) => {
+                    let place = line.place.as_ref().map(|place| match place {
+                        LinePlace::Before(prefix) | LinePlace::After(prefix) => prefix,
+                    });
                     let texts = [&line.path, &line.text]
                         .into_iter()
                         .chain(&line.base)
-                        .chain(&line.matcher);
+                        .chain(&line.matcher)
+                        .chain(place);
                     for text in texts {
                         found.scan(text, layers);
                     }
@@ -248,6 +259,9 @@ impl<'a> Sources<'a> {
                     let layers: Vec<&Vars> = std::iter::once(&template.vars)
                         .chain(layers.iter().copied())
                         .collect();
+                    for default in left_out(template, args) {
+                        inner.scan(default, &layers);
+                    }
                     self.block(&template.body, &layers, &mut inner);
                     let call = format!("{} {args}", template.name);
                     let label = format!(
@@ -267,7 +281,6 @@ impl<'a> Sources<'a> {
         }
     }
 
-    /// A `from` source, with how many files a directory has.
     /// The text of the files a `template` copy step fills in, so the secrets
     /// they use are listed too. Unreadable ones are left out.
     fn templated(&self, source: &str, dir: bool) -> Vec<String> {
@@ -288,6 +301,7 @@ impl<'a> Sources<'a> {
             .collect()
     }
 
+    /// A `from` source, with how many files a directory has.
     fn copy(&self, source: &str, dir: bool) -> String {
         if source.contains("{{") {
             return source.to_string();
@@ -320,6 +334,19 @@ impl<'a> Sources<'a> {
             None => origin.to_string(),
         }
     }
+}
+
+/// The defaults of the parameters a call leaves out.
+fn left_out<'a>(template: &'a Template, args: &str) -> Vec<&'a str> {
+    let params = template.params.as_deref().unwrap_or_default();
+    let words = split_call(args, Some(params)).unwrap_or_default();
+    let by_position = words.iter().filter(|w| w.name.is_none()).count();
+    params
+        .iter()
+        .skip(by_position)
+        .filter(|p| !words.iter().any(|w| w.name.as_ref() == Some(&p.name)))
+        .filter_map(|p| p.default.as_deref())
+        .collect()
 }
 
 /// What a task or template call reads.
@@ -381,7 +408,23 @@ impl Found {
 mod tests {
     use super::*;
     use crate::exec::select;
-    use crate::parser::parse_file;
+    use crate::parser::{parse_file, parse_str};
+
+    #[test]
+    fn defaults_a_call_leaves_out() {
+        let file = parse_str(
+            "template x(a=\"{{ secrets.a }}\", b=\"{{ secrets.b }}\") {\n run echo {{ a }} {{ b }}\n}\n\
+             task t {\n x\n x b=1\n x 1\n}\n",
+            Path::new("/tmp"),
+        )
+        .unwrap();
+        let tree = render(&file, &["t".to_string()], &Extra::default());
+        let secrets: Vec<&str> = tree
+            .lines()
+            .filter_map(|l| l.split_once("secrets: ").map(|(_, names)| names))
+            .collect();
+        assert_eq!(secrets, ["a, b", "a", "b"]);
+    }
 
     #[test]
     fn tree_by_file() {

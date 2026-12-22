@@ -427,9 +427,9 @@ pub fn set_mtime(ctx: &Ctx, task: &str, path: &Path, mtime: i64, sudo: bool) -> 
                 u64::try_from(mtime.div_euclid(1_000_000_000)).unwrap_or(0),
                 u32::try_from(mtime.rem_euclid(1_000_000_000)).unwrap_or(0),
             );
-        return std::fs::File::options()
-            .write(true)
-            .open(path)
+        // The owner can set it through either; a read-only file only opens to read.
+        return std::fs::File::open(path)
+            .or_else(|_| std::fs::File::options().write(true).open(path))
             .and_then(|f| f.set_modified(time))
             .with_context(|| format!("failed to set the modification time of {}", path.display()));
     }
@@ -557,10 +557,12 @@ fn write_remote(
         )
     } else {
         // Like a local write: through symlinks, and never readable with
-        // looser permissions than `mode`, even for a moment.
+        // looser permissions than `mode`, even for a moment. The owner needs
+        // to be able to write it until then, also with a `mode` like 400.
+        let writable = mode | 0o200;
         format!(
             "mkdir -p -- \"$(dirname -- {p})\" || exit 1\n\
-             if [ -e {p} ]; then chmod {mode:o} {p} || exit 1; fi\n\
+             if [ -e {p} ]; then chmod {writable:o} {p} || exit 1; fi\n\
              (umask 077 && cat > {p}) || exit 1\n\
              chmod {mode:o} {p}\n"
         )
@@ -584,10 +586,10 @@ fn write_local(path: &Path, content: &[u8], mode: u32) -> Result<()> {
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         // Set the mode before writing, so content like secrets is never
-        // readable with looser permissions, even for a moment.
-        let permissions = || std::fs::Permissions::from_mode(mode);
+        // readable with looser permissions, even for a moment. The owner needs
+        // to be able to write it until then, also with a `mode` like 400.
         if path.exists() {
-            std::fs::set_permissions(path, permissions())?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o200))?;
         }
         std::fs::OpenOptions::new()
             .write(true)
@@ -597,7 +599,7 @@ fn write_local(path: &Path, content: &[u8], mode: u32) -> Result<()> {
             .open(path)?
             .write_all(content)?;
         // The umask may have removed bits from a new file.
-        std::fs::set_permissions(path, permissions())?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
     {

@@ -431,6 +431,7 @@ impl<'a> Runner<'a> {
                     } else if let Some(parent) = &task.parent
                         && !self.opts.pull
                         && !self.opts.undo
+                        && !self.opts.adopt
                         && outcomes[index[parent.as_str()]] != Some(Outcome::Ran)
                     {
                         let parent_outcome = &outcomes[index[parent.as_str()]];
@@ -556,6 +557,9 @@ impl<'a> Runner<'a> {
             Outcome::UpToDate if self.opts.undo && (!diff || ui.verbose || !lines.is_empty()) => {
                 Some(ui::nothing_to_undo(name))
             }
+            Outcome::Ran if self.opts.adopt && self.opts.mode == Mode::Run => {
+                Some(ui::done(name, detail))
+            }
             Outcome::Ran if self.opts.checking() => Some(ui::would_change(name, detail)),
             Outcome::Ran => Some(ui::done(name, detail)),
             Outcome::UpToDate if !diff || ui.verbose => Some(ui::up_to_date(name)),
@@ -654,6 +658,11 @@ pub fn summarize(
         ));
         return true;
     }
+    if opts.adopt && ran == 0 && failed.is_empty() {
+        let text = style("Nothing to record in the undo journal").bold();
+        ui.line(format!("{} {text} {elapsed}", style("✓").green().bold()));
+        return true;
+    }
     if opts.checking() && ran == 0 && failed.is_empty() {
         ui.line(format!(
             "{} {} {elapsed}",
@@ -674,6 +683,8 @@ pub fn summarize(
     }
     let verb = if opts.pull {
         "differ"
+    } else if opts.adopt && opts.mode == Mode::Run {
+        "recorded in the undo journal"
     } else if opts.checking() {
         "would change"
     } else {
