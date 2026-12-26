@@ -15,10 +15,9 @@ whose files are checked for unknown and unused names before an apply.
 - **Part 2 is built** in the same version: `in "dir" { }`, `from "files/"` for `file` and
   `directory`, and variables in `mode` and `owner`. Alex approved the syntax, including the new meaning of a
   trailing slash on a `directory` source.
-- **Part 3**: the task files, docs and the `pi-new-app` skill are migrated in system-config. Applied
-  in containers with stubs and dummy secrets, old and new give the same files, owners, modes and docker calls. `-D --no-secrets`
-  against the three servers shows nothing from the migration. Left: the full `-D` with the security key, and
-  `images.task` and `stack-image.task`, once the Pi has 0.25.0. `services/` had nothing to change.
+- **Part 3 is done**: system-config's task files, docs and the `pi-new-app` skill use the new syntax. `-D` against the
+  three servers, with secrets (on the Pi also with `--root`), showed that nothing would change. `services/` had nothing to
+  change. The Pi's own taskpod is 0.25.0, and `images.task` and `stack-image.task` followed once it was pinned.
 
 system-config's systemd reload fixes are committed (99c5ace).
 
