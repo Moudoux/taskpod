@@ -9,13 +9,16 @@ whose files are checked for unknown and unused names before an apply.
 
 ## Status (2026-12-26)
 
-- **Part 1 is built**, not committed, as 0.25.0: `src/check.rs`, `src/diag.rs`, error recovery in the
+- **Part 1 is built**, as 0.25.0 (14a2c3f): `src/check.rs`, `src/diag.rs`, error recovery in the
   parser, `{{ env.NAME }}` instead of the environment fallback, and the extension. All five main files of
   system-config pass it without errors or warnings.
-- **Part 2 is built** in the same version, also not committed: `in "dir" { }`, `from "files/"` for `file` and
+- **Part 2 is built** in the same version: `in "dir" { }`, `from "files/"` for `file` and
   `directory`, and variables in `mode` and `owner`. Alex approved the syntax, including the new meaning of a
   trailing slash on a `directory` source.
-- **Part 3** isn't started. It waits for the new version to be installed.
+- **Part 3**: the task files, docs and the `pi-new-app` skill are migrated in system-config. Applied
+  in containers with stubs and dummy secrets, old and new give the same files, owners, modes and docker calls. `-D --no-secrets`
+  against the three servers shows nothing from the migration. Left: the full `-D` with the security key, and
+  `images.task` and `stack-image.task`, once the Pi has 0.25.0. `services/` had nothing to change.
 
 system-config's systemd reload fixes are committed (99c5ace).
 
