@@ -19,7 +19,7 @@ whose files are checked for unknown and unused names before an apply.
   three servers, with secrets (on the Pi also with `--root`), showed that nothing would change. `services/` had nothing to
   change. The Pi's own taskpod is 0.25.0, and `images.task` and `stack-image.task` followed once it was pinned.
 
-system-config's systemd reload fixes are committed (99c5ace).
+system-config's systemd reload fixes are committed (3ba6659).
 
 Decided for `--check`:
 
