@@ -232,7 +232,7 @@ impl<'r> TaskRun<'r> {
                     let known = match &file.source {
                         FileSource::Copy(source) if file.dir => {
                             let mut names = Vec::new();
-                            let listed = copy_source(source, scope, source_dir(file, &ctx.dir))
+                            let listed = source_path(file, source, scope, &path)
                                 .and_then(|dir| list_files(&dir, "", &mut names));
                             out.extend(names.iter().map(|name| path.join(name)));
                             listed.is_ok()

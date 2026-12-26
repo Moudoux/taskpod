@@ -1,5 +1,6 @@
 //! Variables and `{{ name }}` templating.
 
+use crate::diag::Place;
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,9 @@ use std::sync::{Arc, OnceLock};
 
 /// How deep variables may reference other variables before we assume a cycle.
 const MAX_DEPTH: usize = 32;
+
+/// The prefix of environment variables in templates: `{{ env.HOME }}`.
+pub const ENV: &str = "env.";
 
 /// The value of a lazy variable once it was worked out, shared by copies of
 /// the variable that would give the same value.
@@ -54,7 +58,7 @@ impl Var {
     }
 
     /// The texts whose `{{ }}` are filled in to work it out.
-    fn texts(&self) -> Vec<&str> {
+    pub fn texts(&self) -> Vec<&str> {
         match self {
             Var::Literal(_) | Var::Tmp(_) => Vec::new(),
             Var::Template(text) | Var::Shell(text, _) => vec![text],
@@ -131,9 +135,24 @@ impl Prompt {
 }
 
 #[derive(Debug, Default)]
-pub struct Vars(HashMap<String, Var>);
+pub struct Vars(HashMap<String, Var>, HashMap<String, Place>);
 
 impl Vars {
+    /// A variable from a `let`, and where that is.
+    pub fn define(&mut self, name: String, var: Var, place: Place) {
+        self.1.insert(name.clone(), place);
+        self.set(name, var);
+    }
+
+    /// Where a variable's `let` is, if it has one.
+    pub fn place(&self, name: &str) -> Option<&Place> {
+        self.1.get(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Var)> {
+        self.0.iter()
+    }
+
     pub fn set(&mut self, name: impl Into<String>, var: Var) {
         self.0.insert(name.into(), var);
     }
@@ -157,6 +176,7 @@ impl Vars {
                 .iter()
                 .map(|(name, var)| (name.clone(), var.for_call()))
                 .collect(),
+            HashMap::new(),
         )
     }
 
@@ -416,8 +436,18 @@ impl Ctx {
         std::fs::remove_dir_all(dir).map_err(|e| anyhow!("failed to remove {dir}: {e}"))
     }
 
+    /// Whether a local command can't start because its directory isn't there
+    /// yet, like one an earlier step makes: a check there fails, as it does on
+    /// another machine, where `cd` fails.
+    fn is_missing(&self, cwd: &Path) -> bool {
+        self.remote.is_none() && !cwd.as_os_str().is_empty() && !cwd.exists()
+    }
+
     /// Run a check and report whether it succeeded. Output is discarded.
     pub fn check(&self, script: &str, cwd: &Path) -> Result<bool> {
+        if self.is_missing(cwd) {
+            return Ok(false);
+        }
         let mut spawn = self.command(script, cwd);
         spawn.command.stdout(Stdio::null()).stderr(Stdio::null());
         let (mut child, job) = spawn
@@ -436,6 +466,9 @@ impl Ctx {
     /// What a command prints, trimmed, whether or not it succeeds. Its
     /// errors are discarded. Fails only if it can't run, or wants the terminal.
     pub fn stdout(&self, script: &str, cwd: &Path) -> Result<String> {
+        if self.is_missing(cwd) {
+            return Ok(String::new());
+        }
         let mut spawn = self.command(script, cwd);
         spawn.command.stdout(Stdio::piped()).stderr(Stdio::null());
         let (child, job) = spawn
@@ -643,6 +676,10 @@ impl<'a> Scope<'a> {
             }
             return self.ctx.secrets.get(secret).map_err(|e| anyhow!(e));
         }
+        if let Some(env) = name.strip_prefix(ENV) {
+            return std::env::var(env)
+                .map_err(|_| anyhow!("environment variable '{env}' isn't set"));
+        }
         if let Some((scope, var)) = self.find(name) {
             let scope = Scope {
                 known: self.known,
@@ -659,12 +696,15 @@ impl<'a> Scope<'a> {
             "dir" => Some(self.ctx.dir.display().to_string()),
             _ => None,
         };
-        if let Some(value) = builtin.or_else(|| std::env::var(name).ok()) {
+        if let Some(value) = builtin {
             return Ok(value);
         }
         // Missing positional template arguments are empty, like in a shell.
         if name.chars().all(|c| c.is_ascii_digit()) {
             return Ok(String::new());
+        }
+        if std::env::var_os(name).is_some() {
+            bail!("unknown variable '{name}', did you mean `{ENV}{name}`?");
         }
         bail!("unknown variable '{name}'")
     }
@@ -774,23 +814,33 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// The names `text` uses as `{{ name }}` (not escaped as `\{{`).
-fn references(text: &str) -> Vec<&str> {
-    let mut names = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("{{") {
-        let after = &rest[start + 2..];
-        if rest[..start].ends_with('\\') {
-            rest = after;
+/// Every `{{ }}` in `text` (not escaped as `\{{`): where it starts, and what's
+/// in it, or `None` if it's never closed.
+pub fn uses(text: &str) -> Vec<(usize, Option<&str>)> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(start) = text[from..].find("{{") {
+        let at = from + start;
+        let after = &text[at + 2..];
+        if text[from..at].ends_with('\\') {
+            from = at + 2;
             continue;
         }
-        let Some(end) = after.find("}}") else {
-            break;
-        };
-        names.push(after[..end].trim());
-        rest = &after[end + 2..];
+        let end = after.find("}}");
+        found.push((at, end.map(|end| &after[..end])));
+        match end {
+            Some(end) => from = at + 2 + end + 2,
+            None => break,
+        }
     }
-    names
+    found
+}
+
+/// The names `text` uses as `{{ name }}`.
+fn references(text: &str) -> impl Iterator<Item = &str> {
+    uses(text)
+        .into_iter()
+        .filter_map(|(_, name)| Some(name?.trim()))
 }
 
 pub fn is_var_char(c: char) -> bool {
@@ -841,6 +891,13 @@ mod tests {
         assert!(scope.expand("{{ nope_not_defined }}").is_err());
         assert!(scope.expand("{{ x").is_err());
         assert_eq!(scope.expand("[{{ 3 }}]").unwrap(), "[]");
+        // The environment is only `env.`.
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(scope.expand("{{ env.PATH }}").unwrap(), path);
+        let error = scope.expand("{{ PATH }}").unwrap_err().to_string();
+        assert!(error.contains("did you mean `env.PATH`?"), "{error}");
+        let error = scope.expand("{{ env.TASKPOD_NOPE }}").unwrap_err();
+        assert!(error.to_string().contains("isn't set"), "{error}");
     }
 
     #[test]

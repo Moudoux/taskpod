@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
+use taskpod::diag::{Diagnostic, Errors, Severity};
 use taskpod::exec::{Mode, Options, Runner, select, summarize};
 use taskpod::ui::ui;
 use taskpod::vars::Scope;
@@ -55,7 +56,9 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["list", "check", "json", "graph"])]
     pub sources: bool,
 
-    /// Check the file for errors without running anything
+    /// Check the file and what it includes for mistakes, without running anything: unknown
+    /// names (secrets too, without decrypting), missing files, and as warnings, unused
+    /// variables and templates, and paths two tasks write
     #[arg(long)]
     pub check: bool,
 
@@ -170,15 +173,53 @@ fn main() -> ExitCode {
         }
         Err(error) => {
             ui().end();
-            let error = format!("{error:#}");
-            eprintln!(
-                "{} {}",
-                style("error:").red().bold(),
-                taskpod::ui::redact(&error)
-            );
+            match error.downcast_ref::<Errors>() {
+                Some(Errors(errors)) => errors.iter().for_each(print_diagnostic),
+                None => {
+                    let error = format!("{error:#}");
+                    let error = taskpod::ui::redact(&error);
+                    eprintln!("{} {error}", style("error:").red().bold());
+                }
+            }
             ExitCode::FAILURE
         }
     }
+}
+
+fn print_diagnostic(diagnostic: &Diagnostic) {
+    let severity = match diagnostic.severity {
+        Severity::Error => style("error:").red().bold(),
+        Severity::Warning => style("warning:").yellow().bold(),
+    };
+    let text = diagnostic.to_string();
+    eprintln!("{severity} {}", taskpod::ui::redact(&text));
+}
+
+/// `--check`: print every mistake. False if one is an error.
+fn check(args: &Args) -> Result<bool> {
+    let secrets = args.secrets.iter().map(std::path::absolute);
+    let extra = taskpod::check::Extra {
+        secrets: secrets.collect::<std::io::Result<_>>()?,
+    };
+    let found = taskpod::check::check(&args.file, &extra);
+    found.iter().for_each(print_diagnostic);
+    let count = |severity, word: &str| {
+        let n = found.iter().filter(|d| d.severity == severity).count();
+        (n > 0).then(|| format!("{n} {word}{}", if n == 1 { "" } else { "s" }))
+    };
+    let errors = count(Severity::Error, "error");
+    let warnings = count(Severity::Warning, "warning");
+    let file = args.file.display();
+    match (errors, warnings) {
+        (None, None) => println!("{} {file} is valid", style("✓").green()),
+        (None, Some(w)) => println!("{} {file} is valid, {w}", style("✓").green()),
+        (Some(e), w) => {
+            let counts: Vec<String> = std::iter::once(e).chain(w).collect();
+            eprintln!("{} {file} has {}", style("✗").red(), counts.join(", "));
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn mode(args: &Args) -> Mode {
@@ -203,9 +244,12 @@ fn run(mut args: Args) -> Result<bool> {
             anyhow::bail!("--no-secrets only works with --dry-run or --diff");
         }
     }
-    // Checking and listing only read the file, they don't need the machine.
+    if args.check {
+        return check(&args);
+    }
+    // Listing only reads the file, it doesn't need the machine.
     let remote = match &args.host {
-        Some(host) if !args.check && !args.list && args.graph.is_none() && !args.sources => {
+        Some(host) if !args.list && args.graph.is_none() && !args.sources => {
             Some(std::sync::Arc::new(taskpod::remote::Remote::connect(host)?))
         }
         _ => None,
@@ -221,11 +265,6 @@ fn run(mut args: Args) -> Result<bool> {
     }
     if args.no_secrets {
         file.ctx.secrets.disable();
-    }
-
-    if args.check {
-        println!("{} {} is valid", style("✓").green(), args.file.display());
-        return Ok(true);
     }
 
     if args.list {

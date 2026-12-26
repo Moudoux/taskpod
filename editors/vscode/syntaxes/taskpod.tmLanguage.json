@@ -411,13 +411,33 @@
           }
         },
         {
-          "match": "\\b(owner)\\s+([\\w.-]+(?::[\\w.-]+)?)",
+          "match": "\\b(owner)\\s+((?:[\\w.-]|\\{\\{\\s*[\\p{L}\\p{N}_.\\-/]+\\s*\\}\\})+(?::(?:[\\w.-]|\\{\\{\\s*[\\p{L}\\p{N}_.\\-/]+\\s*\\}\\})+)?)",
           "captures": {
             "1": {
               "name": "entity.other.attribute-name.taskpod"
             },
             "2": {
-              "name": "variable.other.constant.owner.taskpod"
+              "name": "variable.other.constant.owner.taskpod",
+              "patterns": [
+                {
+                  "include": "#interpolation"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "match": "\\b(mode)\\s+((?:[0-7]|\\{\\{\\s*[\\p{L}\\p{N}_.\\-/]+\\s*\\}\\})+)",
+          "captures": {
+            "1": {
+              "name": "entity.other.attribute-name.taskpod"
+            },
+            "2": {
+              "patterns": [
+                {
+                  "include": "#interpolation"
+                }
+              ]
             }
           }
         },
@@ -441,7 +461,7 @@
           }
         },
         {
-          "match": "^\\s*(desc|workdir|notice)\\b",
+          "match": "^\\s*(desc|workdir|in|notice)\\b",
           "captures": {
             "1": {
               "name": "keyword.other.directive.taskpod"
@@ -472,7 +492,7 @@
       ]
     },
     "call": {
-      "begin": "^\\s+(?!(?:desc|needs|lock|if|unless|ask|changed|sudo|terminal|manual|interactive|workdir|keep|notice|let|run|undo|file|directory|line|lines|setting|wait|get|set|else)\\b)([\\p{L}\\p{N}_.+-]+)(?=\\s|$)",
+      "begin": "^\\s+(?!(?:desc|needs|lock|if|unless|ask|changed|sudo|terminal|manual|interactive|workdir|in|keep|notice|let|run|undo|file|directory|line|lines|setting|wait|get|set|else)\\b)([\\p{L}\\p{N}_.+-]+)(?=\\s|$)",
       "beginCaptures": {
         "1": {
           "name": "entity.name.function.call.taskpod"
@@ -677,7 +697,7 @@
       ]
     },
     "call-block": {
-      "begin": "^\\s+(?!(?:desc|needs|lock|if|unless|ask|changed|sudo|terminal|manual|interactive|workdir|keep|notice|let|run|undo|file|directory|line|lines|setting|wait|get|set|else)\\b)([\\p{L}\\p{N}_.+-]+)(?=(?:\\s[^#]*)?\\s\\{\\s*(?:#.*)?$|\\s*\\{\\s*(?:#.*)?$)",
+      "begin": "^\\s+(?!(?:desc|needs|lock|if|unless|ask|changed|sudo|terminal|manual|interactive|workdir|in|keep|notice|let|run|undo|file|directory|line|lines|setting|wait|get|set|else)\\b)([\\p{L}\\p{N}_.+-]+)(?=(?:\\s[^#]*)?\\s\\{\\s*(?:#.*)?$|\\s*\\{\\s*(?:#.*)?$)",
       "beginCaptures": {
         "1": {
           "name": "entity.name.function.call.taskpod"
@@ -741,13 +761,18 @@
           }
         },
         {
-          "match": "\\b(owner)\\s+([\\w.-]+(?::[\\w.-]+)?)",
+          "match": "\\b(owner)\\s+((?:[\\w.-]|\\{\\{\\s*[\\p{L}\\p{N}_.\\-/]+\\s*\\}\\})+(?::(?:[\\w.-]|\\{\\{\\s*[\\p{L}\\p{N}_.\\-/]+\\s*\\}\\})+)?)",
           "captures": {
             "1": {
               "name": "entity.other.attribute-name.taskpod"
             },
             "2": {
-              "name": "variable.other.constant.owner.taskpod"
+              "name": "variable.other.constant.owner.taskpod",
+              "patterns": [
+                {
+                  "include": "#interpolation"
+                }
+              ]
             }
           }
         },

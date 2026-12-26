@@ -16,7 +16,14 @@
 #                              (-g dot for Graphviz, -g mermaid)
 #   taskpod spec.task --sources
 #                              every file it reads and the secrets each task uses
-#   taskpod spec.task --check  check the file for errors
+#   taskpod spec.task --check  find mistakes without running anything: every
+#                              unknown name (also in steps whose guards would
+#                              skip them, in `template` files, and secrets,
+#                              without decrypting them) and missing `from` file.
+#                              Warns about variables and templates nothing uses
+#                              (except in files outside this one's directory,
+#                              which others may share), and about two tasks that
+#                              write one path differently
 #   taskpod spec.task -D --json --no-secrets
 #                              the diff as JSON for editors, without decrypting secrets
 
@@ -30,7 +37,8 @@ let today = $(date +%A)        # shell output, run once when first used
 #   let host = input "Hostname" "archbox"        text, with an optional default
 # Without a terminal: confirm is false, choose takes the first option, input the default.
 # Built in: {{ home }}, {{ user }}, {{ pwd }} and {{ dir }} (this file's
-# directory). Unknown names fall back to environment variables: {{ HOME }}.
+# directory). {{ env.NAME }} is an environment variable, of the machine
+# taskpod runs on (also with --host); one that isn't set is an error.
 # {{ tmp }} is a new empty directory on the machine being configured, made
 # when first used: one for each task (its inline blocks share it) and one for
 # each template call, deleted once that ends (a dry run shows
@@ -107,6 +115,7 @@ task hello {
     # built-in checks, which need no shell (when the whole check is one of them):
     #   exists "path"          something is at the path (through symlinks), on the
     #                          machine being configured; relative to the workdir
+    #                          (when that doesn't exist, every check in it fails)
     #   which name             a program on the PATH (an `env` file's PATH counts),
     #                          or with a /, an executable file
     #   $(command) == "value"  what the command prints, trimmed, is the value;
@@ -217,6 +226,22 @@ template build-from(repo) {
     }
 }
 
+# `in "dir" {` runs its steps in a directory, and their relative paths start
+# there too. It can use variables, and a relative one starts at the directory
+# around it. The steps count as the task's own: a `changed` in it also sees
+# changes before it, and one after it sees the changes in it. The directory
+# needn't exist yet when the first `file` step makes it.
+task in-a-directory {
+    let bits = 600
+    in "/tmp/taskpod-example/app" {
+        file "app.conf" mode {{ bits }} "port = 80\n"
+        in "data" {
+            file "seed.txt" "one\n"
+        }
+        changed run echo "app changed in $PWD"
+    }
+}
+
 task greetings {
     greet world                  # hello, world
     greet you hi                 # hi, you
@@ -237,7 +262,9 @@ task setup {
     # Files are written only when their content, mode or owner differs (through
     # symlinks); diffs say when only the encoding, line endings or final newline do.
     #   mode 600           permission bits, default 644, or 755 for content starting with #!
-    #   owner user:group   checked and set, writes with sudo
+    #   owner user:group   checked and set, writes with sudo. Both can have variables
+    #                      (`owner {{ user }}:app mode {{ bits }}`), and --pull leaves
+    #                      one that does as it is, and says so
     #   encoding utf-16le  utf-8 (default), utf-8-bom, utf-16le, utf-16be, latin1 or ascii
     #   sudo               write as root, renaming a new file over the old one, so
     #                      programs watching the directory never see it go missing.
@@ -266,6 +293,13 @@ task setup {
         """
     file "/tmp/taskpod-example/copy.task" mode 600 from "spec.task"
     #   file "~/app/compose.yml" template from "files/compose.yml"
+    # A source that ends in `/` has the step's own path under it, with the home
+    # directory as `home`, for `directory` steps too:
+    #   file "/etc/hosts" sudo from "files/"       # files/etc/hosts
+    #   file "~/app/compose.yml" from "files/"     # files/home/app/compose.yml
+    #   in "~/app" {
+    #       file "compose.yml" from "files/"       # the same
+    #   }
     file "/tmp/taskpod-example/windows.txt" encoding utf-16le "for notepad\n"
     # `directory` copies every file in a `from` directory (subdirectories
     # included), each like its own file step with the same options. Files

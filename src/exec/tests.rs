@@ -1,5 +1,5 @@
 use super::*;
-use crate::ast::{Encoding, FileSource, Step};
+use crate::ast::{Encoding, FileMode, FileSource, Step};
 use crate::parser::parse_str;
 
 fn options(jobs: usize) -> Options {
@@ -1587,7 +1587,7 @@ fn directories_are_copied_from_directories() {
     assert!(err.contains("copied `from`"), "{err}");
     // A `file` from a directory says to use `directory`.
     std::fs::create_dir(dir.path().join("src")).unwrap();
-    let source = "task t {\n file \"out\" from \"src/\"\n}\n";
+    let source = "task t {\n file \"out\" from \"src\"\n}\n";
     let outcome = &run(source, dir.path(), &options(1), &[])["t"];
     assert!(
         matches!(outcome, Outcome::Failed(e) if e.contains("copy it with `directory`")),
@@ -2118,7 +2118,7 @@ fn directories_without_from_parse() {
         panic!()
     };
     assert!(step.dir && matches!(step.source, FileSource::Empty));
-    assert_eq!(step.mode, Some(0o750));
+    assert_eq!(step.mode, Some(FileMode::Bits(0o750)));
     let err = parse_str(
         "task t {\n directory \"/x\" encoding latin1\n}\n",
         Path::new("/tmp"),
@@ -3604,4 +3604,239 @@ fn utf16_needs_its_byte_order_mark() {
     assert_eq!(Encoding::Utf16Be.decode(&[0xFF, 0xFE, b'a', 0]), None);
     let bytes = Encoding::Utf16Be.encode("a").unwrap();
     assert_eq!(Encoding::Utf16Be.decode(&bytes).as_deref(), Some("a"));
+}
+
+/// A stack in `in "~/app" {`, with its files in `files/`, on a fake remote.
+#[cfg(unix)]
+const STACK: &str = r#"
+    let mode = 640
+    template compose(dir=".") {
+        changed
+        workdir "{{ dir }}"
+        run pwd >> up.log
+        undo echo down >> ../down.log
+    }
+    task t {
+        let name = "web"
+        in "~/app" {
+            file "compose.yml" template from "files/"
+            directory "conf" mode {{ mode }} from "files/"
+            in "deep" {
+                file "x" mode "6{{ low }}" "x"
+            }
+            compose
+        }
+    }
+    let low = "00"
+"#;
+
+#[cfg(unix)]
+fn stack_files(dir: &Path) {
+    std::fs::create_dir_all(dir.join("files/home/app/conf/sub")).unwrap();
+    std::fs::write(dir.join("files/home/app/compose.yml"), "name: {{ name }}\n").unwrap();
+    std::fs::write(dir.join("files/home/app/conf/a"), "a").unwrap();
+    std::fs::write(dir.join("files/home/app/conf/sub/b"), "b").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn in_blocks_with_mirrored_sources() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    stack_files(dir.path());
+    let (remote, home) = fake_remote(dir.path());
+    let mode = |name: &str| {
+        std::fs::metadata(home.join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+
+    // The directory isn't there yet.
+    let mut diff = options(1);
+    diff.mode = Mode::Diff;
+    let (outcome, labels) = remote_labels(STACK, dir.path(), &remote, &diff);
+    assert_eq!(outcome, Outcome::Ran, "{labels:?}");
+    assert_eq!(labels[0], "in ~/app", "{labels:?}");
+    assert!(!home.join("app").exists());
+
+    let outcomes = run_remote(STACK, dir.path(), &remote, &options(1));
+    assert_eq!(outcomes["t"], Outcome::Ran, "{outcomes:?}");
+    assert_eq!(read(&home, "app/compose.yml"), "name: web\n");
+    assert_eq!(read(&home, "app/conf/sub/b"), "b");
+    assert_eq!((mode("app/conf/a"), mode("app/deep/x")), (0o640, 0o600));
+    let log = read(&home, "app/up.log");
+    assert!(log.trim_end().ends_with("/home/app"), "{log}");
+    let outcomes = run_remote(STACK, dir.path(), &remote, &options(1));
+    assert_eq!(outcomes["t"], Outcome::UpToDate, "{outcomes:?}");
+
+    // A file gone from the source is undone, and `changed` follows it.
+    std::fs::remove_file(dir.path().join("files/home/app/conf/sub/b")).unwrap();
+    let outcomes = run_remote(STACK, dir.path(), &remote, &options(1));
+    assert_eq!(outcomes["t"], Outcome::Ran, "{outcomes:?}");
+    assert!(!home.join("app/conf/sub/b").exists());
+    assert_eq!(read(&home, "app/up.log").lines().count(), 2);
+
+    let mut opts = options(1);
+    opts.undo = true;
+    let outcomes = run_remote(STACK, dir.path(), &remote, &opts);
+    assert_eq!(outcomes["t"], Outcome::Ran, "{outcomes:?}");
+    assert!(!home.join("app/compose.yml").exists() && !home.join("app/deep/x").exists());
+    assert_eq!(read(&home, "down.log"), "down\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn mirrored_sources_outside_the_home_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let inside = root.join("files").join(root.strip_prefix("/").unwrap());
+    std::fs::create_dir_all(inside.join("etc")).unwrap();
+    std::fs::write(inside.join("etc/x"), "x").unwrap();
+    let source = format!(
+        "task t {{\n file \"{0}/etc/x\" from \"files/\"\n in \"{0}/etc\" {{\n  file \"./../etc/y\" from \"files/\"\n }}\n}}\n",
+        root.display()
+    );
+    std::fs::write(inside.join("etc/y"), "y").unwrap();
+    let outcomes = run(&source, &root, &options(1), &[]);
+    assert_eq!(outcomes["t"], Outcome::Ran, "{outcomes:?}");
+    assert_eq!(
+        (read(&root, "etc/x"), read(&root, "etc/y")),
+        ("x".into(), "y".into())
+    );
+    let mirrored = |path: &str| super::mirrored(Path::new(path), Some("/home/me"));
+    assert_eq!(mirrored("/etc/x").unwrap(), Path::new("etc/x"));
+    assert_eq!(mirrored("/home/me/x").unwrap(), Path::new("home/x"));
+    assert_eq!(mirrored("/home/meg/x").unwrap(), Path::new("home/meg/x"));
+    assert_eq!(mirrored("x"), None);
+    assert_eq!(
+        super::mirrored(Path::new("/x"), Some("/")).unwrap(),
+        Path::new("x")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn checks_in_a_directory_that_isnt_there_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "task t {\n in \"new\" {\n  unless true {\n   file \"a\" \"a\"\n  }\n  if $(echo x) == \"\" {\n   file \"b\" \"b\"\n  }\n }\n}\n";
+    let mut diff = options(1);
+    diff.mode = Mode::Diff;
+    let outcomes = run(source, dir.path(), &diff, &[]);
+    assert_eq!(outcomes["t"], Outcome::Ran, "{outcomes:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn modes_from_variables_are_checked_and_not_pulled() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let source = |mode: &str| {
+        format!(
+            "let mode = {mode}\ntask t {{\n file \"x\" mode {{{{ mode }}}} \"x\"\n file \"y\" mode \"600\" \"y\"\n}}\n"
+        )
+    };
+    let outcomes = run(&source("9"), dir.path(), &options(1), &[]);
+    assert!(
+        matches!(&outcomes["t"], Outcome::Failed(e) if e.contains("invalid octal mode '9', from `mode {{ mode }}`")),
+        "{outcomes:?}"
+    );
+    let main = dir.path().join("main.task");
+    std::fs::write(&main, source("600")).unwrap();
+    let file = crate::parser::parse_file(&main).unwrap();
+    let order = select(&file, &[]).unwrap();
+    Runner::new(&file, &options(1)).run(&order);
+    for name in ["x", "y"] {
+        let path = dir.path().join(name);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let mut opts = options(1);
+    opts.pull = true;
+    opts.yes = true;
+    let runner = Runner::new(&file, &opts);
+    runner.run(&order);
+    super::pull::apply(&std::mem::take(&mut *runner.edits.lock().unwrap()));
+    assert_eq!(
+        std::fs::read_to_string(&main).unwrap(),
+        source("600").replace("\"600\"", "\"640\"")
+    );
+    let mut diff = options(1);
+    diff.pull = true;
+    let document = check_json("", dir.path(), Mode::Diff, |f| *f = file);
+    assert!(
+        document.to_string().contains("mode 640 → 600"),
+        "{document}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pulls_into_mirrored_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    stack_files(dir.path());
+    let (remote, home) = fake_remote(dir.path());
+    run_remote(STACK, dir.path(), &remote, &options(1));
+    std::fs::write(home.join("app/conf/a"), "changed").unwrap();
+    std::fs::write(home.join("app/conf/sub/new"), "new").unwrap();
+    std::fs::write(home.join("app/compose.yml"), "name: web\nmore: 1\n").unwrap();
+    let mut file = parse_str(STACK, dir.path()).unwrap();
+    file.ctx.remote = Some(remote);
+    let mut opts = options(1);
+    opts.pull = true;
+    opts.yes = true;
+    let runner = Runner::new(&file, &opts);
+    runner.run(&["t".to_string()]);
+    super::pull::apply(&std::mem::take(&mut *runner.edits.lock().unwrap()));
+    let files = dir.path().join("files/home/app");
+    assert_eq!(read(&files, "conf/a"), "changed");
+    assert_eq!(read(&files, "conf/sub/new"), "new");
+    assert_eq!(read(&files, "compose.yml"), "name: {{ name }}\nmore: 1\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn steps_in_a_plain_block_count_as_the_tasks_own() {
+    let dir = tempfile::tempdir().unwrap();
+    // A wrong PIN fails before anything changes, also for secrets in `in`.
+    let source = "secrets \"secrets.json\"\ntask t {\n file \"a\" \"a\"\n in \"d\" {\n  file \"b\" \"{{ secrets.env }}\"\n }\n}\n";
+    let outcomes = run_with_pin(source, dir.path(), Mode::Run);
+    assert!(matches!(&outcomes["t"], Outcome::Failed(_)), "{outcomes:?}");
+    assert!(!dir.path().join("a").exists());
+
+    // A failure before the last `changed` step owes it, one after doesn't.
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    std::fs::create_dir(dir.path().join("d")).unwrap();
+    write("d/b", "b");
+    write("d/c", "c");
+    let source = "task t {\n in \"d\" {\n  file \"a\" \"a\"\n  file \"b\" from \"src-b\"\n  changed run echo up >> log\n  file \"c\" from \"src-c\"\n }\n}\n";
+    let outcomes = run(source, dir.path(), &options(1), &[]);
+    assert!(matches!(&outcomes["t"], Outcome::Failed(e) if e.contains("src-b")));
+    assert_eq!(read(dir.path(), "d/log"), "");
+    write("src-b", "b");
+    let outcomes = run(source, dir.path(), &options(1), &[]);
+    assert!(matches!(&outcomes["t"], Outcome::Failed(e) if e.contains("src-c")));
+    assert_eq!(read(dir.path(), "d/log"), "up\n");
+    write("src-c", "c");
+    let outcomes = run(source, dir.path(), &options(1), &[]);
+    assert_eq!(outcomes["t"], Outcome::UpToDate);
+    assert_eq!(read(dir.path(), "d/log"), "up\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn adopts_in_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("d")).unwrap();
+    std::fs::write(dir.path().join("d/a"), "a").unwrap();
+    let source = "task t {\n in \"d\" {\n  file \"a\" new \"a\"\n }\n}\n";
+    adopt(source, dir.path(), Mode::Run);
+    let outcomes = undo(&source.replace(" new", ""), dir.path(), Mode::Run, &[]);
+    assert_eq!(outcomes["t"], Outcome::Ran, "{outcomes:?}");
+    assert!(!dir.path().join("d/a").exists());
 }

@@ -1,8 +1,9 @@
 //! The parsed form of a task file.
 
+use crate::diag::{Diagnostic, Place, did_you_mean};
 use crate::vars::{Ctx, Vars};
-use anyhow::{Result, bail};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use anyhow::Result;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 pub struct TaskFile {
@@ -14,8 +15,37 @@ pub struct TaskFile {
     pub vars: Vars,
     /// Guards that apply to the whole file.
     pub guards: Vec<Guard>,
+    pub guard_places: Vec<Place>,
     pub tasks: BTreeMap<String, Task>,
     pub templates: HashMap<String, Template>,
+    /// Mistakes found while parsing.
+    pub errors: Vec<Diagnostic>,
+    /// What the mistakes left out, so using it isn't one more mistake.
+    pub lost: Lost,
+    /// Whether each `include ... if` reads its file, by task file and line:
+    /// what its check said, or what `--check` wants to look at.
+    pub includes: HashMap<(PathBuf, usize), bool>,
+    /// The files being read now, each included by the one before it.
+    pub reading: Vec<PathBuf>,
+}
+
+/// Names a mistake left undefined.
+#[derive(Debug, Default)]
+pub struct Lost {
+    /// Tasks, templates and variables.
+    pub names: HashSet<String>,
+    /// `vars` files that can't be read, by their `as name.`.
+    pub prefixes: Vec<String>,
+    /// It could be any name: an include that can't be read, for one.
+    pub all: bool,
+}
+
+impl Lost {
+    pub fn has(&self, name: &str) -> bool {
+        self.all
+            || self.names.contains(name)
+            || self.prefixes.iter().any(|p| name.starts_with(p.as_str()))
+    }
 }
 
 /// A file-level statement that reads another file, for `--sources`.
@@ -58,6 +88,7 @@ pub struct Task {
     pub vars: Vars,
     pub body: Block,
     pub origin: String,
+    pub place: Place,
 }
 
 #[derive(Debug)]
@@ -70,6 +101,7 @@ pub struct Template {
     pub vars: Vars,
     pub body: Block,
     pub origin: String,
+    pub place: Place,
 }
 
 /// A template parameter: `name`, or `name="default"` for an optional one.
@@ -295,6 +327,8 @@ fn plural(n: usize, word: &str) -> String {
 #[derive(Debug, Default)]
 pub struct Block {
     pub guards: Vec<Guard>,
+    /// Where each guard is written.
+    pub guard_places: Vec<Place>,
     pub locks: Vec<String>,
     /// Ask for sudo credentials before running. Implies `terminal`.
     pub sudo: bool,
@@ -303,16 +337,28 @@ pub struct Block {
     pub terminal: bool,
     /// `keep`: `--undo` leaves what this block did in place.
     pub keep: bool,
-    /// `workdir` in a template or an inline block: where its checks and
+    /// `workdir` in a template or an inline block, or `in "dir" {`: where its checks and
     /// commands run, relative to the directory around it. A task's own is
     /// [`Task::workdir`].
     pub workdir: Option<String>,
     pub steps: Vec<Step>,
+    /// Where each step is written.
+    pub places: Vec<Place>,
     /// `} else {` after an `if` block: run instead when its guard fails.
     pub otherwise: Option<Box<Block>>,
 }
 
 impl Block {
+    pub fn push(&mut self, step: Step, place: Place) {
+        self.steps.push(step);
+        self.places.push(place);
+    }
+
+    /// The steps, each with where it's written.
+    pub fn placed(&self) -> impl Iterator<Item = (&Step, &Place)> {
+        self.steps.iter().zip(&self.places)
+    }
+
     /// A `changed` block that only runs commands, with no `undo` and no
     /// `keep`, like a restart after a config file changed. `--undo` runs it
     /// again once the steps before it are undone, if that changed something.
@@ -321,6 +367,21 @@ impl Block {
             && !self.keep
             && !self.steps.is_empty()
             && self.steps.iter().all(|s| matches!(s, Step::Run(_)))
+    }
+
+    /// A block with nothing to say about whether it runs, like `in "dir" {`:
+    /// its steps are as good as the ones around it.
+    pub fn is_plain(&self) -> bool {
+        self.guards.is_empty() && self.otherwise.is_none()
+    }
+
+    /// What the block is shown as.
+    pub fn label(&self) -> String {
+        match (self.guards.first(), &self.workdir) {
+            (Some(guard), _) => guard.describe(),
+            (None, Some(dir)) => format!("in {dir}"),
+            (None, None) => "block".to_string(),
+        }
     }
 
     /// The inline blocks directly in this one, `else` blocks included.
@@ -408,8 +469,12 @@ pub struct FileStep {
     /// place under `path`, as if it had its own step.
     pub dir: bool,
     pub source: FileSource,
+    /// `from "files/"`: the source is a directory, and the content is what's in
+    /// it at the step's own path: `files/etc/x` for `/etc/x`, `files/home/x`
+    /// for `~/x`.
+    pub mirror: bool,
     /// Permission bits, default 644 (755 for content starting with `#!`).
-    pub mode: Option<u32>,
+    pub mode: Option<FileMode>,
     /// `user` or `user:group`; only checked and set when given.
     pub owner: Option<String>,
     pub encoding: Encoding,
@@ -425,6 +490,25 @@ pub struct FileStep {
     pub keep: bool,
     /// Where the step is written, so `--pull` can rewrite it.
     pub origin: FileOrigin,
+}
+
+/// A step's `mode`: its bits, or text with variables that gives them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileMode {
+    Bits(u32),
+    Text(String),
+}
+
+impl FileMode {
+    /// Permission bits written in octal.
+    pub fn parse(text: &str) -> std::result::Result<u32, String> {
+        let digits = !text.is_empty() && text.chars().all(|c| c.is_digit(8));
+        digits
+            .then(|| u32::from_str_radix(text, 8).ok())
+            .flatten()
+            .filter(|bits| *bits <= 0o7777)
+            .ok_or_else(|| format!("invalid octal mode '{text}'"))
+    }
 }
 
 /// `line "path" [sudo] [new] [keep] [base "path"] [match "start"]
@@ -730,10 +814,7 @@ impl Step {
             Step::File(file) => format!("file {}", file.path),
             Step::Line(line) => format!("line {}", line.path),
             Step::Call { template, args } => format!("{template} {args}").trim().to_string(),
-            Step::Block(block) => block
-                .guards
-                .first()
-                .map_or_else(|| "block".to_string(), Guard::describe),
+            Step::Block(block) => block.label(),
         }
     }
 }
@@ -746,27 +827,54 @@ impl TaskFile {
             declarations: Vec::new(),
             vars: Vars::default(),
             guards: Vec::new(),
+            guard_places: Vec::new(),
             tasks: BTreeMap::new(),
             templates: HashMap::new(),
+            errors: Vec::new(),
+            lost: Lost::default(),
+            includes: HashMap::new(),
+            reading: Vec::new(),
         }
     }
 
-    /// Check references and add the `needs` of called templates to each task.
-    pub fn link(&mut self) -> Result<()> {
-        for template in self.templates.values() {
+    /// Add the `needs` of called templates to each task, and check references.
+    pub fn link(&mut self) -> Vec<Diagnostic> {
+        let mut errors = Vec::new();
+        let mut templates: Vec<&Template> = self.templates.values().collect();
+        templates.sort_by_key(|t| &t.name);
+        for template in templates {
             let mut stack = vec![template.name.as_str()];
-            self.check_calls(&template.body, &mut stack, &template.origin)?;
+            self.check_calls(&template.body, &mut stack, &mut errors);
         }
         let mut hoisted = Vec::new();
         for task in self.tasks.values() {
-            self.check_calls(&task.body, &mut Vec::new(), &task.origin)?;
+            self.check_calls(&task.body, &mut Vec::new(), &mut errors);
+            for need in task.needs.iter().filter(|n| self.is_unknown_task(n)) {
+                errors.push(self.unknown_task(&task.place, &format!("task '{}'", task.name), need));
+            }
+            if let Some(parent) = task.parent.as_ref().filter(|p| self.is_unknown_task(p)) {
+                let mut error =
+                    self.unknown_task(&task.place, &format!("task '{}'", task.name), parent);
+                error.at = Some(task.place.source.line_col(task.place.word(parent)));
+                errors.push(error);
+            }
+            let mut called = BTreeMap::new();
+            self.called(&task.body, &mut called);
             let mut needs = BTreeSet::new();
-            self.template_needs(&task.body, &mut needs);
-            needs.remove(task.name.as_str());
-            hoisted.push((
-                task.name.clone(),
-                needs.into_iter().map(String::from).collect::<Vec<_>>(),
-            ));
+            for template in called.values() {
+                for need in &template.needs {
+                    if self.is_unknown_task(need) {
+                        errors.push(self.unknown_task(
+                            &template.place,
+                            &format!("template '{}'", template.name),
+                            need,
+                        ));
+                    }
+                    needs.insert(need.clone());
+                }
+            }
+            needs.remove(&task.name);
+            hoisted.push((task.name.clone(), needs));
         }
         for (name, needs) in hoisted {
             let task = self.tasks.get_mut(&name).expect("task exists");
@@ -776,33 +884,47 @@ impl TaskFile {
                 }
             }
         }
-        for task in self.tasks.values() {
-            for need in task.needs.iter().chain(&task.parent) {
-                if !self.tasks.contains_key(need) {
-                    bail!(
-                        "{}: task '{}' needs unknown task '{need}'",
-                        task.origin,
-                        task.name
-                    );
-                }
-            }
-        }
-        Ok(())
+        // A template's are found again for each call.
+        let mut seen = HashSet::new();
+        errors.retain(|e| seen.insert(e.clone()));
+        errors
+    }
+
+    fn is_unknown_task(&self, name: &str) -> bool {
+        !self.tasks.contains_key(name) && !self.lost.has(name)
+    }
+
+    fn unknown_task(&self, place: &Place, who: &str, need: &str) -> Diagnostic {
+        let hint = did_you_mean(need, self.tasks.keys().map(String::as_str));
+        let message = format!("{who} needs unknown task '{need}'{hint}");
+        place.error(place.need(need), message)
     }
 
     fn check_calls<'a>(
         &'a self,
         block: &'a Block,
         stack: &mut Vec<&'a str>,
-        origin: &str,
-    ) -> Result<()> {
+        errors: &mut Vec<Diagnostic>,
+    ) {
         for inner in block.inner_blocks() {
-            self.check_calls(inner, stack, origin)?;
+            self.check_calls(inner, stack, errors);
         }
-        for step in &block.steps {
+        for (step, place) in block.placed() {
             if let Step::Call { template, args } = step {
+                let at = place.word(template);
                 let Some(called) = self.templates.get(template) else {
-                    bail!("{origin}: unknown directive or template '{template}'");
+                    if !self.lost.has(template) {
+                        let known = self.templates.keys().map(String::as_str);
+                        let hint = did_you_mean(
+                            template,
+                            known.chain(crate::parser::DIRECTIVES.iter().copied()),
+                        );
+                        errors.push(place.error(
+                            at,
+                            format!("unknown directive or template '{template}'{hint}"),
+                        ));
+                    }
+                    continue;
                 };
                 // Arguments with variables are checked once they're worked out.
                 if !args.contains("{{") {
@@ -811,29 +933,31 @@ impl TaskFile {
                         .map_err(|e| e.to_string())
                         .and_then(|a| called.check_call(&a));
                     if let Err(e) = checked {
-                        bail!("{origin}: `{}`: {e}", call.trim());
+                        errors.push(place.error(at, format!("`{}`: {e}", call.trim())));
                     }
                 }
                 if stack.contains(&template.as_str()) {
-                    bail!("{origin}: template '{template}' calls itself");
+                    errors.push(place.error(at, format!("template '{template}' calls itself")));
+                    continue;
                 }
                 stack.push(template);
-                self.check_calls(&called.body, stack, &called.origin)?;
+                self.check_calls(&called.body, stack, errors);
                 stack.pop();
             }
         }
-        Ok(())
     }
 
-    fn template_needs<'a>(&'a self, block: &'a Block, needs: &mut BTreeSet<&'a str>) {
+    /// The templates a block calls, also through others.
+    fn called<'a>(&'a self, block: &'a Block, out: &mut BTreeMap<&'a str, &'a Template>) {
         for inner in block.inner_blocks() {
-            self.template_needs(inner, needs);
+            self.called(inner, out);
         }
         for step in &block.steps {
-            if let Step::Call { template, .. } = step {
-                let template = &self.templates[template];
-                needs.extend(template.needs.iter().map(String::as_str));
-                self.template_needs(&template.body, needs);
+            if let Step::Call { template, .. } = step
+                && let Some(template) = self.templates.get(template)
+                && out.insert(&template.name, template).is_none()
+            {
+                self.called(&template.body, out);
             }
         }
     }

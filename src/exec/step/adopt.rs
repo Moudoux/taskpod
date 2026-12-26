@@ -74,7 +74,7 @@ impl<'r> TaskRun<'r> {
             return self.adopt_path(&path, root, &format!("directory {}", path.display()), depth);
         };
         // Each file a `directory ... from` writes.
-        let dir = copy_source(source, scope, source_dir(file, &self.runner.file.ctx.dir))?;
+        let dir = source_path(file, source, scope, &path)?;
         let mut names = Vec::new();
         list_files(&dir, "", &mut names)
             .with_context(|| format!("failed to list {}", dir.display()))?;

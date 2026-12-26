@@ -377,3 +377,39 @@ task b {
   ]);
   expect(index.refs.map((r) => r.name)).toEqual(["inner", "outer"]);
 });
+
+test("in blocks and sources that mirror the path", () => {
+  const index = parse(
+    [
+      "task t {",
+      '  in "~/app" { # why',
+      '    file "a.yml" template from "files/"',
+      '    in "sub" {',
+      '      directory "../b" from "files/"',
+      "    }",
+      "  }",
+      '  file "/etc/x" from "files/"',
+      '  file "{{ home }}/y" from "files/"',
+      '  file "z" from "files/"',
+      '  file "/etc/x" from "files/x"',
+      "  note a",
+      "}",
+      "task u {",
+      "  run true",
+      "}",
+    ].join("\n"),
+  );
+  expect(index.paths.filter((p) => p.kind === "from").map((p) => p.path)).toEqual([
+    "files/home/app/a.yml",
+    "files/home/app/b",
+    "files/etc/x",
+    "files/home/y",
+    "files/",
+    "files/x",
+  ]);
+  expect(index.refs.filter((r) => r.kind === "template").map((r) => r.name)).toEqual(["note"]);
+  expect(index.tasks.map((t) => [t.name, t.line, t.endLine])).toEqual([
+    ["t", 0, 12],
+    ["u", 13, 15],
+  ]);
+});

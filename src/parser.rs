@@ -5,11 +5,11 @@
 //! `unless`) are passed to the shell as written.
 
 use crate::ast::*;
-use crate::vars::{Ctx, Prompt, Scope, Var, Vars, expand_tilde};
+use crate::diag::{Diagnostic, Errors, Place, Source};
+use crate::vars::{Ctx, ENV, Prompt, Scope, Var, Vars, expand_tilde};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
-
-const MAX_INCLUDE_DEPTH: usize = 16;
+use std::sync::Arc;
 
 /// Parse a task file and everything it includes.
 pub fn parse_file(path: &Path) -> Result<TaskFile> {
@@ -21,38 +21,71 @@ pub fn parse_file_on(
     path: &Path,
     remote: Option<std::sync::Arc<crate::remote::Remote>>,
 ) -> Result<TaskFile> {
+    let mut file = read_file(path, remote, |_| ());
+    finish(&mut file)?;
+    Ok(file)
+}
+
+/// Parse a task file and what it includes, noting mistakes in
+/// [`TaskFile::errors`] instead of stopping at them. `setup` comes first.
+pub(crate) fn read_file(
+    path: &Path,
+    remote: Option<Arc<crate::remote::Remote>>,
+    setup: impl FnOnce(&mut TaskFile),
+) -> TaskFile {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut ctx = Ctx::new(dir);
     ctx.remote = remote;
     let mut file = TaskFile::new(ctx, path.clone());
-    parse_into(&mut file, &path, 0)?;
-    file.link()?;
-    Ok(file)
+    setup(&mut file);
+    if let Err(e) = parse_into(&mut file, &path) {
+        file.errors
+            .push(Diagnostic::file(&path, format!("failed to read it: {e}")));
+    }
+    file
 }
 
 /// Parse task file source, used by tests and tools.
 pub fn parse_str(source: &str, dir: &Path) -> Result<TaskFile> {
     let path = dir.join("<string>");
     let mut file = TaskFile::new(Ctx::new(dir.to_path_buf()), path.clone());
-    Parser::new(source, path).parse(&mut file, 0)?;
-    file.link()?;
+    Parser::new(source, path).parse(&mut file);
+    finish(&mut file)?;
     Ok(file)
 }
 
-fn parse_into(file: &mut TaskFile, path: &Path, depth: usize) -> Result<()> {
-    if depth > MAX_INCLUDE_DEPTH {
-        bail!("includes nest too deeply at {}", path.display());
+/// Link a parsed file, and fail with every mistake there is.
+fn finish(file: &mut TaskFile) -> std::result::Result<(), Errors> {
+    let mut errors = std::mem::take(&mut file.errors);
+    errors.extend(file.link());
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(Errors(errors))
     }
-    let source = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    Parser::new(&source, path.to_path_buf()).parse(file, depth)
+}
+
+fn parse_into(file: &mut TaskFile, path: &Path) -> std::io::Result<()> {
+    let source = std::fs::read_to_string(path)?;
+    file.reading
+        .push(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+    Parser::new(&source, path.to_path_buf()).parse(file);
+    file.reading.pop();
+    Ok(())
 }
 
 struct Parser<'s> {
     src: &'s str,
     pos: usize,
     path: PathBuf,
+    source: Arc<Source>,
+    /// Mistakes so far: a statement with one is left out, and parsing goes on after it.
+    errors: Vec<Diagnostic>,
+    /// The names of `let`s, tasks and templates left out.
+    lost: Vec<String>,
+    /// Where to go on after an error, when it isn't after the statement.
+    resume: Option<usize>,
 }
 
 /// The parts of a task or template body.
@@ -79,7 +112,15 @@ enum BodyKind {
 
 impl<'s> Parser<'s> {
     fn new(src: &'s str, path: PathBuf) -> Self {
-        Parser { src, pos: 0, path }
+        Parser {
+            src,
+            pos: 0,
+            source: Source::new(path.clone(), src),
+            path,
+            errors: Vec::new(),
+            lost: Vec::new(),
+            resume: None,
+        }
     }
 
     fn dir(&self) -> PathBuf {
@@ -91,130 +132,220 @@ impl<'s> Parser<'s> {
 
     // ---- Statements -------------------------------------------------------
 
-    fn parse(&mut self, file: &mut TaskFile, depth: usize) -> Result<()> {
+    fn parse(mut self, file: &mut TaskFile) {
         loop {
             self.skip_trivia();
             if self.eof() {
-                return Ok(());
+                break;
             }
             let start = self.pos;
-            let keyword = self.word("a statement")?;
-            match keyword.as_str() {
-                "let" => {
-                    let (name, var) = self.let_value()?;
-                    file.vars.set(name, var);
+            if let Err(e) = self.statement(file, start) {
+                self.recover(start, e);
+            }
+        }
+        file.errors.append(&mut self.errors);
+        file.lost.names.extend(self.lost);
+    }
+
+    /// Note a statement's mistake, and go on after the statement.
+    fn recover(&mut self, start: usize, error: anyhow::Error) {
+        self.note(start, error);
+        self.pos = match self.resume.take() {
+            Some(pos) => pos,
+            None => self.pos.max(self.statement_end(start)),
+        };
+    }
+
+    fn note(&mut self, start: usize, error: anyhow::Error) {
+        let error = error
+            .downcast::<Diagnostic>()
+            .unwrap_or_else(|e| self.diagnostic(start, format!("{e:#}")));
+        self.errors.push(error);
+    }
+
+    /// Where the statement at `start` ends, with the blocks it opens, for one
+    /// that couldn't be parsed.
+    fn statement_end(&self, start: usize) -> usize {
+        let mut pos = start;
+        loop {
+            let line = &self.src[pos..];
+            let len = line.find('\n').map_or(line.len(), |n| n + 1);
+            let text = line[..len].trim_end();
+            // A `"""` that's opened and not closed on the line.
+            if text.matches("\"\"\"").count() % 2 == 1 {
+                let open = pos + text.rfind("\"\"\"").unwrap_or(0) + 3;
+                match self.src[open..].find("\"\"\"") {
+                    Some(close) => pos = open + close + 3,
+                    None => return self.src.len(),
                 }
-                "env" => {
-                    let path = self.string()?;
-                    self.end_of_line()?;
-                    let path = self.resolve(&path);
-                    self.declare(file, start, DeclarationKind::Env, &path);
-                    load_env_file(&path, file).map_err(|e| self.error_at(start, e))?;
+                continue;
+            }
+            pos += len;
+            if len == 0 {
+                return pos;
+            }
+            if strip_comment(text).trim_end().ends_with('{') {
+                match self.block_end(pos, true) {
+                    Ok(end) => pos = end + 1,
+                    Err(_) => return self.next_definition(pos),
                 }
-                "vars" => {
-                    let path = self.string()?;
-                    self.skip_inline_ws();
-                    let save = self.pos;
-                    let prefix = if self.word("").ok().as_deref() == Some("as") {
-                        let at = self.pos;
-                        let name = self.word("a name for the variables")?;
-                        if !name.chars().all(crate::vars::is_var_char) || name.contains('.') {
-                            return Err(self.error_at(at, format!("invalid name '{name}'")));
-                        }
-                        Some(name)
-                    } else {
-                        self.pos = save;
-                        None
-                    };
-                    self.end_of_line()?;
-                    let path = self.resolve(&path);
-                    self.declare(file, start, DeclarationKind::Vars, &path);
-                    load_vars_file(&path, prefix.as_deref(), file)
-                        .map_err(|e| self.error_at(start, e))?;
-                }
-                "secrets" => {
-                    let path = self.string()?;
-                    self.end_of_line()?;
-                    let path = self.resolve(&path);
-                    for path in glob(&path).map_err(|e| self.error_at(start, e))? {
-                        self.declare(file, start, DeclarationKind::Secrets, &path);
-                        file.ctx.secrets.add(path);
+            } else if !text.ends_with('\\') {
+                return pos;
+            }
+        }
+    }
+
+    fn statement(&mut self, file: &mut TaskFile, start: usize) -> Result<()> {
+        let keyword = self.word("a statement")?;
+        match keyword.as_str() {
+            "let" => {
+                let (name, var) = self.let_value()?;
+                file.vars.define(name, var, self.place(start));
+            }
+            "env" => {
+                let path = self.string()?;
+                self.end_of_line()?;
+                let path = self.resolve(&path);
+                self.declare(file, start, DeclarationKind::Env, &path);
+                load_env_file(&path, file).map_err(|e| {
+                    file.lost.all = true;
+                    self.error_at(start, format!("{e:#}"))
+                })?;
+            }
+            "vars" => {
+                let path = self.string()?;
+                self.skip_inline_ws();
+                let save = self.pos;
+                let prefix = if self.word("").ok().as_deref() == Some("as") {
+                    let at = self.pos;
+                    let name = self.word("a name for the variables")?;
+                    if !name.chars().all(crate::vars::is_var_char) || name.contains('.') {
+                        return Err(self.error_at(at, format!("invalid name '{name}'")));
                     }
-                }
-                "age-key" => {
-                    let path = self.string()?;
-                    let plugin = self.optional_plugin()?;
-                    self.end_of_line()?;
-                    let path = self.resolve(&path);
-                    self.declare(file, start, DeclarationKind::AgeKey, &path);
-                    file.ctx.secrets.set_age_key(path, plugin);
-                }
-                "include" => {
-                    let path = self.string()?;
-                    let guard = self.optional_guard()?;
-                    self.end_of_line()?;
-                    let path = self.resolve(&path);
-                    if let Some(guard) = guard {
-                        let scope = Scope::root(&file.vars, &file.ctx);
-                        let cwd = file.ctx.default_cwd(&self.dir());
-                        if !guard_passes(&guard, &scope, &cwd)? {
-                            let skipped = Some(guard.describe());
-                            self.declare(file, start, DeclarationKind::Include { skipped }, &path);
-                            continue;
-                        }
+                    self.check_reserved(at, &format!("{name}."))?;
+                    Some(name)
+                } else {
+                    self.pos = save;
+                    None
+                };
+                self.end_of_line()?;
+                let path = self.resolve(&path);
+                self.declare(file, start, DeclarationKind::Vars, &path);
+                load_vars_file(&path, prefix.as_deref(), file).map_err(|e| {
+                    match prefix {
+                        Some(prefix) => file.lost.prefixes.push(format!("{prefix}.")),
+                        None => file.lost.all = true,
                     }
-                    let kind = DeclarationKind::Include { skipped: None };
-                    self.declare(file, start, kind, &path);
-                    parse_into(file, &path, depth + 1)
-                        .map_err(|e| self.error_at(start, format!("in include: {e:#}")))?;
+                    self.error_at(start, format!("{e:#}"))
+                })?;
+            }
+            "secrets" => {
+                let path = self.string()?;
+                self.end_of_line()?;
+                let path = self.resolve(&path);
+                for path in glob(&path).map_err(|e| self.error_at(start, e))? {
+                    self.declare(file, start, DeclarationKind::Secrets, &path);
+                    file.ctx.secrets.add(path);
                 }
-                "shell" => {
-                    let shell = self.string()?;
-                    self.end_of_line()?;
-                    let parts: Vec<String> = shell.split_whitespace().map(String::from).collect();
-                    if parts.is_empty() {
-                        return Err(self.error_at(start, "shell must not be empty"));
-                    }
-                    file.ctx.shell = parts;
-                }
-                "if" | "unless" | "ask" => {
-                    let guard = self.guard(&keyword)?;
-                    file.guards.push(guard);
-                }
-                "task" | "subtask" | "template" => {
-                    self.definition(file, &keyword, Vec::new(), start)?;
-                }
-                // `sudo interactive task name {`: flags before a definition.
-                flag if is_header_flag(flag) => {
-                    let mut flags = vec![(keyword.clone(), start)];
-                    let kind = loop {
-                        let at = self.pos;
-                        let word = self.word("'task', 'subtask', 'template' or another flag")?;
-                        match word.as_str() {
-                            "task" | "subtask" | "template" => break word,
-                            flag if is_header_flag(flag) => {
-                                if flags.iter().any(|(f, _)| f == flag) {
-                                    return Err(
-                                        self.error_at(at, format!("'{flag}' is given twice"))
-                                    );
+            }
+            "age-key" => {
+                let path = self.string()?;
+                let plugin = self.optional_plugin()?;
+                self.end_of_line()?;
+                let path = self.resolve(&path);
+                self.declare(file, start, DeclarationKind::AgeKey, &path);
+                file.ctx.secrets.set_age_key(path, plugin);
+            }
+            "include" => {
+                let path = self.string()?;
+                let guard = self.optional_guard()?;
+                self.end_of_line()?;
+                let path = self.resolve(&path);
+                if let Some(guard) = guard {
+                    let key = (self.path.clone(), self.line_col(start).0);
+                    let read = match file.includes.get(&key) {
+                        Some(read) => *read,
+                        None => {
+                            let scope = Scope::root(&file.vars, &file.ctx);
+                            let cwd = file.ctx.default_cwd(&self.dir());
+                            match guard_passes(&guard, &scope, &cwd) {
+                                Ok(passes) => passes,
+                                // `--check` never decrypts: it reads the file on its own.
+                                Err(e) if crate::secrets::not_checked(&e) => false,
+                                Err(e) => {
+                                    file.lost.all = true;
+                                    return Err(self.error_at(start, format!("{e:#}")));
                                 }
-                                flags.push((word, at));
                             }
-                            other => {
-                                return Err(self.error_at(
+                        }
+                    };
+                    file.includes.insert(key, read);
+                    if !read {
+                        let skipped = Some(guard.describe());
+                        self.declare(file, start, DeclarationKind::Include { skipped }, &path);
+                        return Ok(());
+                    }
+                }
+                let kind = DeclarationKind::Include { skipped: None };
+                self.declare(file, start, kind, &path);
+                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if file.reading.contains(&canonical) {
+                    let message = format!("{} includes itself", path.display());
+                    return Err(self.error_at(start, message));
+                }
+                if let Err(e) = parse_into(file, &path) {
+                    file.lost.all = true;
+                    let message = format!("failed to read {}: {e}", path.display());
+                    return Err(self.error_at(start, message));
+                }
+            }
+            "shell" => {
+                let shell = self.string()?;
+                self.end_of_line()?;
+                let parts: Vec<String> = shell.split_whitespace().map(String::from).collect();
+                if parts.is_empty() {
+                    return Err(self.error_at(start, "shell must not be empty"));
+                }
+                file.ctx.shell = parts;
+            }
+            "if" | "unless" | "ask" => {
+                let guard = self.guard(&keyword)?;
+                file.guards.push(guard);
+                file.guard_places.push(self.place(start));
+            }
+            "task" | "subtask" | "template" => {
+                self.definition(file, &keyword, Vec::new(), start)?;
+            }
+            // `sudo interactive task name {`: flags before a definition.
+            flag if is_header_flag(flag) => {
+                let mut flags = vec![(keyword.clone(), start)];
+                let kind = loop {
+                    let at = self.pos;
+                    let word = self.word("'task', 'subtask', 'template' or another flag")?;
+                    match word.as_str() {
+                        "task" | "subtask" | "template" => break word,
+                        flag if is_header_flag(flag) => {
+                            if flags.iter().any(|(f, _)| f == flag) {
+                                return Err(self.error_at(at, format!("'{flag}' is given twice")));
+                            }
+                            flags.push((word, at));
+                        }
+                        other => {
+                            return Err(self.error_at(
                                     at,
                                     format!("expected 'task', 'subtask' or 'template' after '{keyword}', found '{other}'"),
                                 ));
-                            }
                         }
-                    };
-                    self.definition(file, &kind, flags, start)?;
-                }
-                other => {
-                    return Err(self.error_at(start, format!("unknown statement '{other}'")));
-                }
+                    }
+                };
+                self.definition(file, &kind, flags, start)?;
+            }
+            other => {
+                let hint = crate::diag::did_you_mean(other, STATEMENTS.iter().copied());
+                return Err(self.error_at(start, format!("unknown statement '{other}'{hint}")));
             }
         }
+        Ok(())
     }
 
     fn body(&mut self, kind: BodyKind, open: usize) -> Result<Body> {
@@ -234,220 +365,297 @@ impl<'s> Parser<'s> {
                         return Ok(body);
                     }
                 }
-                self.end_of_line()?;
+                if let Err(e) = self.end_of_line() {
+                    self.note(open, e);
+                    self.skip_to_line_end();
+                }
                 return Ok(body);
             }
             let start = self.pos;
-            let keyword = self.word("a directive")?;
-            let task_only = |p: &Self| {
-                if kind != BodyKind::Task {
-                    Err(p.error_at(start, format!("'{keyword}' can only be used in tasks")))
-                } else {
-                    Ok(())
+            // A definition at the start of a line: this body was never closed.
+            if self.at_definition() {
+                self.resume = Some(start);
+                return Err(self.error_at(open, "missing closing '}'"));
+            }
+            if let Err(e) = self.directive(&mut body, &kind, start) {
+                if self.resume.is_some() {
+                    return Err(e);
                 }
-            };
-            let not_in_block = |p: &Self| {
-                if kind == BodyKind::Block {
-                    let message =
-                        format!("'{keyword}' can't be used in an inline block, put it in the task");
-                    Err(p.error_at(start, message))
-                } else {
-                    Ok(())
-                }
-            };
-            match keyword.as_str() {
-                "desc" => {
-                    task_only(self)?;
-                    body.desc = Some(self.string()?);
-                    self.end_of_line()?;
-                }
-                "needs" => {
-                    not_in_block(self)?;
-                    body.needs.extend(self.words("a task name")?);
-                }
-                "lock" => body.block.locks.extend(self.words("a lock name")?),
-                "if" | "unless" | "ask" => {
-                    let (guard, opens_block) = self.guard_line(&keyword)?;
-                    if opens_block {
-                        let inner = self.body(BodyKind::Block, start)?;
-                        let mut block = inner.block;
-                        if inner.else_follows {
-                            if !matches!(guard, Guard::If(_)) {
-                                let message = match &guard {
-                                    Guard::Unless(_) => {
-                                        "`else` only follows an `if` block: \
+                self.recover(start, e);
+            }
+        }
+    }
+
+    /// Whether a line starts here (without indentation) that defines a task or template.
+    fn at_definition(&self) -> bool {
+        (self.pos == 0 || self.src[..self.pos].ends_with('\n'))
+            && Self::is_definition(self.rest().lines().next().unwrap_or_default())
+    }
+
+    /// The start of the first definition from `pos`, a line's start, on.
+    fn next_definition(&self, mut pos: usize) -> usize {
+        for line in self.src[pos..].split_inclusive('\n') {
+            if Self::is_definition(line) {
+                break;
+            }
+            pos += line.len();
+        }
+        pos
+    }
+
+    fn is_definition(line: &str) -> bool {
+        if line.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let mut words = line.split_whitespace().skip_while(|w| is_header_flag(w));
+        matches!(words.next(), Some("task" | "subtask" | "template"))
+            && words.next().is_some_and(|w| w != "{")
+            && strip_comment(line).trim_end().ends_with(['{', '\\'])
+    }
+
+    /// One directive in a body.
+    fn directive(&mut self, body: &mut Body, kind: &BodyKind, start: usize) -> Result<()> {
+        let keyword = self.word("a directive")?;
+        let task_only = |p: &Self| {
+            if *kind != BodyKind::Task {
+                Err(p.error_at(start, format!("'{keyword}' can only be used in tasks")))
+            } else {
+                Ok(())
+            }
+        };
+        let not_in_block = |p: &Self| {
+            if *kind == BodyKind::Block {
+                let message =
+                    format!("'{keyword}' can't be used in an inline block, put it in the task");
+                Err(p.error_at(start, message))
+            } else {
+                Ok(())
+            }
+        };
+        match keyword.as_str() {
+            "desc" => {
+                task_only(self)?;
+                body.desc = Some(self.string()?);
+                self.end_of_line()?;
+            }
+            "needs" => {
+                not_in_block(self)?;
+                body.needs.extend(self.words("a task name")?);
+            }
+            "lock" => body.block.locks.extend(self.words("a lock name")?),
+            "if" | "unless" | "ask" => {
+                let (guard, opens_block) = self.guard_line(&keyword)?;
+                if opens_block {
+                    let inner = self.body(BodyKind::Block, start)?;
+                    let mut block = inner.block;
+                    if inner.else_follows {
+                        if !matches!(guard, Guard::If(_)) {
+                            let message = match &guard {
+                                Guard::Unless(_) => {
+                                    "`else` only follows an `if` block: \
                                         write `unless X { A } else { B }` as `if X { B } else { A }`"
-                                    }
-                                    _ => "`else` only follows an `if` block",
-                                };
-                                return Err(self.error_at(start, message));
-                            }
-                            let open = self.pos;
-                            let other = self.body(BodyKind::Block, open)?;
-                            if other.else_follows {
-                                return Err(self.error_at(open, "an `else` block has no `else`"));
-                            }
-                            block.otherwise = Some(Box::new(other.block));
+                                }
+                                _ => "`else` only follows an `if` block",
+                            };
+                            return Err(self.error_at(start, message));
                         }
-                        block.guards.insert(0, guard);
-                        body.block.steps.push(Step::Block(block));
-                    } else {
-                        body.block.guards.push(guard);
+                        let open = self.pos;
+                        let other = self.body(BodyKind::Block, open)?;
+                        if other.else_follows {
+                            return Err(self.error_at(open, "an `else` block has no `else`"));
+                        }
+                        block.otherwise = Some(Box::new(other.block));
                     }
+                    block.guards.insert(0, guard);
+                    block.guard_places.insert(0, self.place(start));
+                    body.block.push(Step::Block(block), self.place(start));
+                } else {
+                    body.block.guards.push(guard);
+                    body.block.guard_places.push(self.place(start));
                 }
-                "changed" => {
-                    self.skip_inline_ws();
-                    // `changed run <command>`: a block with one command.
-                    if self.eat_keyword("run") {
-                        let script = self.run_script("run")?;
-                        body.block.steps.push(Step::Block(Block {
-                            guards: vec![Guard::Changed],
-                            steps: vec![Step::Run(script)],
-                            ..Block::default()
-                        }));
-                        continue;
-                    }
-                    let opens_block = self.peek() == Some('{');
-                    if opens_block {
-                        self.bump();
-                    }
-                    self.end_of_line()?;
-                    if opens_block {
-                        let inner = self.body(BodyKind::Block, start)?;
-                        let mut block = inner.block;
-                        block.guards.insert(0, Guard::Changed);
-                        body.block.steps.push(Step::Block(block));
-                    } else if kind == BodyKind::Task {
-                        let message = "a task's own `changed` has nothing before it: \
-                            use `changed {` after the steps it follows, or a subtask";
-                        return Err(self.error_at(start, message));
-                    } else {
-                        body.block.guards.push(Guard::Changed);
-                    }
-                }
-                "sudo" => {
-                    self.end_of_line()?;
-                    body.block.sudo = true;
-                }
-                "terminal" => {
-                    self.end_of_line()?;
-                    body.block.terminal = true;
-                }
-                "manual" => {
-                    task_only(self)?;
-                    self.end_of_line()?;
-                    body.manual = true;
-                }
-                "interactive" => {
-                    task_only(self)?;
-                    self.end_of_line()?;
-                    body.interactive = true;
-                }
-                "workdir" => {
-                    let dir = self.string()?;
-                    self.end_of_line()?;
-                    let slot = if kind == BodyKind::Task {
-                        &mut body.workdir
-                    } else {
-                        &mut body.block.workdir
-                    };
-                    if slot.is_some() {
-                        return Err(self.error_at(start, "'workdir' is given twice"));
-                    }
-                    *slot = Some(dir);
-                }
-                "let" => {
-                    not_in_block(self)?;
-                    let (name, var) = self.let_value()?;
-                    body.vars.set(name, var);
-                }
-                "run" => {
+            }
+            "changed" => {
+                self.skip_inline_ws();
+                // `changed run <command>`: a block with one command.
+                if self.eat_keyword("run") {
                     let script = self.run_script("run")?;
-                    body.block.steps.push(Step::Run(script));
+                    let place = self.place(start);
+                    let mut block = Block::default();
+                    block.guards.push(Guard::Changed);
+                    block.guard_places.push(place.clone());
+                    block.push(Step::Run(script), place.clone());
+                    body.block.push(Step::Block(block), place);
+                    return Ok(());
                 }
-                "undo" => {
-                    let script = self.run_script("undo")?;
-                    body.block.steps.push(Step::Undo(script));
+                let opens_block = self.peek() == Some('{');
+                if opens_block {
+                    self.bump();
                 }
-                "keep" => {
-                    self.end_of_line()?;
-                    body.block.keep = true;
+                self.end_of_line()?;
+                if opens_block {
+                    let inner = self.body(BodyKind::Block, start)?;
+                    let mut block = inner.block;
+                    block.guards.insert(0, Guard::Changed);
+                    block.guard_places.insert(0, self.place(start));
+                    body.block.push(Step::Block(block), self.place(start));
+                } else if *kind == BodyKind::Task {
+                    let message = "a task's own `changed` has nothing before it: \
+                            use `changed {` after the steps it follows, or a subtask";
+                    return Err(self.error_at(start, message));
+                } else {
+                    body.block.guards.push(Guard::Changed);
+                    body.block.guard_places.push(self.place(start));
                 }
-                "notice" => {
-                    let text = self.string()?;
-                    self.end_of_line()?;
-                    body.block.steps.push(Step::Notice(text));
+            }
+            "sudo" => {
+                self.end_of_line()?;
+                body.block.sudo = true;
+            }
+            "terminal" => {
+                self.end_of_line()?;
+                body.block.terminal = true;
+            }
+            "manual" => {
+                task_only(self)?;
+                self.end_of_line()?;
+                body.manual = true;
+            }
+            "interactive" => {
+                task_only(self)?;
+                self.end_of_line()?;
+                body.interactive = true;
+            }
+            "workdir" => {
+                let dir = self.string()?;
+                self.end_of_line()?;
+                let slot = if *kind == BodyKind::Task {
+                    &mut body.workdir
+                } else {
+                    &mut body.block.workdir
+                };
+                if slot.is_some() {
+                    return Err(self.error_at(start, "'workdir' is given twice"));
                 }
-                "wait" => {
-                    let wait = self.wait_step()?;
-                    body.block.steps.push(Step::Wait(Box::new(wait)));
+                *slot = Some(dir);
+            }
+            "in" => {
+                let dir = self.string()?;
+                self.open_brace()?;
+                let inner = self.body(BodyKind::Block, start)?;
+                if inner.else_follows {
+                    return Err(self.error_at(start, "`else` only follows an `if` block"));
                 }
-                "setting" => {
-                    let setting = self.setting(start)?;
-                    body.block.steps.push(Step::Setting(Box::new(setting)));
+                let mut block = inner.block;
+                if block.workdir.is_some() {
+                    return Err(self.error_at(
+                        start,
+                        "an `in` block has its directory already, `workdir` gives it twice",
+                    ));
                 }
-                "line" => {
-                    let line = self.line_step()?;
-                    body.block.steps.push(Step::Line(Box::new(line)));
+                block.workdir = Some(dir);
+                body.block.push(Step::Block(block), self.place(start));
+            }
+            "let" => {
+                not_in_block(self)?;
+                let (name, var) = self.let_value()?;
+                body.vars.define(name, var, self.place(start));
+            }
+            "run" => {
+                let script = self.run_script("run")?;
+                body.block.push(Step::Run(script), self.place(start));
+            }
+            "undo" => {
+                let script = self.run_script("undo")?;
+                body.block.push(Step::Undo(script), self.place(start));
+            }
+            "keep" => {
+                self.end_of_line()?;
+                body.block.keep = true;
+            }
+            "notice" => {
+                let text = self.string()?;
+                self.end_of_line()?;
+                body.block.push(Step::Notice(text), self.place(start));
+            }
+            "wait" => {
+                let wait = self.wait_step()?;
+                body.block
+                    .push(Step::Wait(Box::new(wait)), self.place(start));
+            }
+            "setting" => {
+                let setting = self.setting(start)?;
+                body.block
+                    .push(Step::Setting(Box::new(setting)), self.place(start));
+            }
+            "line" => {
+                let line = self.line_step()?;
+                body.block
+                    .push(Step::Line(Box::new(line)), self.place(start));
+            }
+            "lines" => {
+                for (line, place) in self.lines_block(start)? {
+                    body.block.push(Step::Line(Box::new(line)), place);
                 }
-                "lines" => {
-                    for line in self.lines_block(start)? {
-                        body.block.steps.push(Step::Line(Box::new(line)));
-                    }
-                }
-                "file" | "directory" => {
-                    let file = self.file_step(keyword == "directory")?;
-                    body.block.steps.push(Step::File(Box::new(file)));
-                }
-                _ => {
-                    let line = self.rest_of_line();
-                    // Template arguments aren't shell, so strip trailing comments.
-                    let args = strip_comment(&line).trim_end();
-                    let head = args
-                        .strip_suffix('{')
-                        .filter(|h| h.is_empty() || h.ends_with([' ', '\t']));
-                    let Some(head) = head.map(str::trim_end) else {
-                        body.block.steps.push(Step::Call {
-                            template: keyword,
-                            args: args.to_string(),
-                        });
-                        self.end_of_line()?;
-                        continue;
+            }
+            "file" | "directory" => {
+                let file = self.file_step(keyword == "directory")?;
+                body.block
+                    .push(Step::File(Box::new(file)), self.place(start));
+            }
+            _ => {
+                let line = self.rest_of_line();
+                // Template arguments aren't shell, so strip trailing comments.
+                let args = strip_comment(&line).trim_end();
+                let head = args
+                    .strip_suffix('{')
+                    .filter(|h| h.is_empty() || h.ends_with([' ', '\t']));
+                let Some(head) = head.map(str::trim_end) else {
+                    let args = args.to_string();
+                    let call = Step::Call {
+                        template: keyword,
+                        args,
                     };
-                    // `name a {` with lines of more words: a call for each line.
-                    let head = head.to_string();
-                    self.end_of_line()?;
-                    let mut calls = 0;
-                    loop {
-                        self.skip_trivia();
-                        if self.eof() {
-                            return Err(self.error_at(start, "missing closing '}'"));
-                        }
-                        if self.peek() == Some('}') {
-                            self.bump();
-                            self.end_of_line()?;
-                            break;
-                        }
-                        let line = self.rest_of_line();
-                        let more = strip_comment(&line).trim_end();
-                        body.block.steps.push(Step::Call {
-                            template: keyword.clone(),
-                            args: format!("{head} {more}").trim().to_string(),
-                        });
-                        calls += 1;
+                    body.block.push(call, self.place(start));
+                    return self.end_of_line();
+                };
+                // `name a {` with lines of more words: a call for each line.
+                let head = head.to_string();
+                self.end_of_line()?;
+                let mut calls = 0;
+                loop {
+                    self.skip_trivia();
+                    if self.eof() {
+                        return Err(self.error_at(start, "missing closing '}'"));
+                    }
+                    if self.peek() == Some('}') {
+                        self.bump();
                         self.end_of_line()?;
+                        break;
                     }
-                    if calls == 0 {
-                        return Err(self.error_at(
-                            start,
-                            format!(
-                                "`{keyword} {{` has no lines: each line is a call of '{keyword}'"
-                            ),
-                        ));
-                    }
+                    let at = self.pos;
+                    let line = self.rest_of_line();
+                    let more = strip_comment(&line).trim_end();
+                    let call = Step::Call {
+                        template: keyword.clone(),
+                        args: format!("{head} {more}").trim().to_string(),
+                    };
+                    let place = Place {
+                        outer: start,
+                        ..self.place(at)
+                    };
+                    body.block.push(call, place);
+                    calls += 1;
+                    self.end_of_line()?;
+                }
+                if calls == 0 {
+                    return Err(self.error_at(
+                        start,
+                        format!("`{keyword} {{` has no lines: each line is a call of '{keyword}'"),
+                    ));
                 }
             }
         }
+        Ok(())
     }
 
     fn guard(&mut self, keyword: &str) -> Result<Guard> {
@@ -699,6 +907,20 @@ impl<'s> Parser<'s> {
         } else {
             None
         };
+        self.definition_body(file, template, name.clone(), parent, flags, start)
+            .inspect_err(|_| self.lost.push(name))
+    }
+
+    /// The rest of a definition, after its name.
+    fn definition_body(
+        &mut self,
+        file: &mut TaskFile,
+        template: bool,
+        name: String,
+        parent: Option<String>,
+        flags: Vec<(String, usize)>,
+        start: usize,
+    ) -> Result<()> {
         let origin = self.origin(start);
         let params = if template { self.params()? } else { None };
         // `task name "what it does"`: its description.
@@ -747,6 +969,7 @@ impl<'s> Parser<'s> {
                 vars: body.vars,
                 body: body.block,
                 origin,
+                place: self.place(start),
             };
             file.templates.insert(name, template);
         } else {
@@ -770,6 +993,7 @@ impl<'s> Parser<'s> {
                 vars: body.vars,
                 body: body.block,
                 origin,
+                place: self.place(start),
             };
             file.tasks.insert(name, task);
         }
@@ -848,6 +1072,7 @@ impl<'s> Parser<'s> {
             {
                 return Err(self.error_at(start, format!("'{name}' can't be a parameter name")));
             }
+            self.check_reserved(start, &name)?;
             if params.iter().any(|p| p.name == name) {
                 return Err(self.error_at(start, format!("parameter '{name}' is named twice")));
             }
@@ -962,7 +1187,31 @@ impl<'s> Parser<'s> {
 
     /// `let name = "string" | $(command) | word`
     fn let_value(&mut self) -> Result<(String, Var)> {
+        self.skip_inline_ws();
+        let at = self.pos;
         let name = self.word("a variable name")?;
+        let var = self
+            .check_reserved(at, &name)
+            .and_then(|()| self.let_right_side())
+            .inspect_err(|_| self.lost.push(name.clone()))?;
+        Ok((name, var))
+    }
+
+    /// `env.` and `secrets.` names can't be defined.
+    fn check_reserved(&self, at: usize, name: &str) -> Result<()> {
+        match [ENV, crate::secrets::PREFIX]
+            .iter()
+            .find(|p| name.starts_with(**p))
+        {
+            Some(prefix) => {
+                Err(self.error_at(at, format!("names that start with `{prefix}` are taken")))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// `= value` of a `let`, to the end of the line.
+    fn let_right_side(&mut self) -> Result<Var> {
         self.skip_inline_ws();
         if self.peek() != Some('=') {
             return Err(self.error("expected '=' after the variable name"));
@@ -971,7 +1220,7 @@ impl<'s> Parser<'s> {
         self.skip_inline_ws();
         if let Some(prompt) = self.prompt()? {
             self.end_of_line()?;
-            return Ok((name, Var::Prompt(prompt, Default::default())));
+            return Ok(Var::Prompt(prompt, Default::default()));
         }
         let var = match self.peek() {
             Some('"' | '\'') => Var::Template(self.string()?),
@@ -982,7 +1231,7 @@ impl<'s> Parser<'s> {
             _ => Var::Literal(self.word("a value")?),
         };
         self.end_of_line()?;
-        Ok((name, var))
+        Ok(var)
     }
 
     /// `confirm "Question"`, `choose "Question" a b "c d"` or `input "Question" ["default"]`.
@@ -1092,6 +1341,7 @@ impl<'s> Parser<'s> {
         let mut new = false;
         let mut keep = false;
         let mut template = false;
+        let mut mirror = false;
         let source = loop {
             self.skip_inline_ws();
             if dir && self.at_line_end() {
@@ -1111,30 +1361,20 @@ impl<'s> Parser<'s> {
                 "mode" => {
                     self.skip_inline_ws();
                     let value_start = self.pos;
-                    let value = self.word("a file mode")?;
+                    let value = self.option_value("a file mode", false)?;
                     origin.mode = Some(self.span(value_start));
-                    let parsed = u32::from_str_radix(&value, 8)
-                        .ok()
-                        .filter(|m| *m <= 0o7777)
-                        .ok_or_else(|| {
-                            self.error_at(start, format!("invalid octal mode '{value}'"))
-                        })?;
-                    mode = Some(parsed);
+                    mode = Some(if value.contains("{{") {
+                        FileMode::Text(value)
+                    } else {
+                        FileMode::Bits(
+                            FileMode::parse(&value).map_err(|e| self.error_at(start, e))?,
+                        )
+                    });
                 }
                 "owner" => {
                     self.skip_inline_ws();
                     let value_start = self.pos;
-                    owner = Some(if let Some('"' | '\'') = self.peek() {
-                        self.string()?
-                    } else {
-                        let user = self.word("a user")?;
-                        if self.peek() == Some(':') {
-                            self.bump();
-                            format!("{user}:{}", self.word("a group")?)
-                        } else {
-                            user
-                        }
-                    });
+                    owner = Some(self.option_value("a user", true)?);
                     origin.owner = Some(self.span(value_start));
                 }
                 "encoding" => {
@@ -1176,6 +1416,7 @@ impl<'s> Parser<'s> {
                 }
                 "from" => {
                     let source = self.string()?;
+                    mirror = source.ends_with('/');
                     let relative = !(source.contains("{{")
                         || source.starts_with('~')
                         || Path::new(&source).is_absolute());
@@ -1228,6 +1469,7 @@ impl<'s> Parser<'s> {
             path,
             dir,
             source,
+            mirror,
             mode,
             owner,
             encoding: if raw {
@@ -1242,6 +1484,38 @@ impl<'s> Parser<'s> {
             keep,
             origin,
         })
+    }
+
+    /// The value of `mode` or `owner`: a string, or a word that can have
+    /// `{{ }}` in it, and with `group`, a `:`.
+    fn option_value(&mut self, what: &str, group: bool) -> Result<String> {
+        self.skip_inline_ws();
+        if let Some('"' | '\'') = self.peek() {
+            return self.string();
+        }
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if self.rest().starts_with("{{") {
+                let line = self.rest().lines().next().unwrap_or_default();
+                let Some(end) = line.find("}}") else {
+                    return Err(self.error("unclosed '{{'"));
+                };
+                self.pos += end + 2;
+            } else if is_word_char(c) || group && c == ':' {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let value = self.src[start..self.pos].to_string();
+        if value.is_empty() || value.starts_with(':') {
+            self.pos = start;
+            self.word(what)?;
+        }
+        if value.ends_with(':') {
+            self.word("a group")?;
+        }
+        Ok(value)
     }
 
     /// `line "path" [sudo] [new] [keep] [base "path"] [match "start"] [before "start" | after "start"] "text"`
@@ -1264,7 +1538,7 @@ impl<'s> Parser<'s> {
 
     /// `lines "path" [options] {` with a line of `[options] "text"` for each
     /// line step in that file: its options are each line's, which add to them.
-    fn lines_block(&mut self, start: usize) -> Result<Vec<LineStep>> {
+    fn lines_block(&mut self, start: usize) -> Result<Vec<(LineStep, Place)>> {
         let path = self.string()?;
         let header = LineStep {
             path,
@@ -1288,8 +1562,13 @@ impl<'s> Parser<'s> {
                 self.end_of_line()?;
                 break;
             }
+            let at = self.pos;
             let (step, _) = self.line_options(header.clone(), false)?;
-            steps.push(step);
+            let place = Place {
+                outer: start,
+                ..self.place(at)
+            };
+            steps.push((step, place));
         }
         if steps.is_empty() {
             return Err(self.error_at(start, "`lines` has no lines in it"));
@@ -1538,15 +1817,23 @@ impl<'s> Parser<'s> {
     /// A shell script ending at the matching `}`. Quotes, comments and
     /// heredocs are skipped when matching braces.
     fn raw_block(&mut self, open: usize) -> Result<String> {
-        let bytes = self.src.as_bytes();
         let start = self.pos;
+        let end = self
+            .block_end(start, false)
+            .map_err(|what| self.error_at(open, format!("unclosed {what} in run block")))?;
+        self.pos = end + 1;
+        Ok(dedent(&self.src[start..end], None))
+    }
+
+    /// The position of the `}` that ends the block whose inside starts at
+    /// `start`, or what isn't closed. With `strings`, `"""` is a string.
+    fn block_end(&self, start: usize, strings: bool) -> std::result::Result<usize, &'static str> {
+        let bytes = self.src.as_bytes();
         let mut i = start;
         let mut depth = 0usize;
         let mut word_start = true;
         // Heredocs whose text starts on the next line.
         let mut heredocs: Vec<String> = Vec::new();
-        let unclosed =
-            |p: &Self, what: &str| p.error_at(open, format!("unclosed {what} in run block"));
         while i < bytes.len() {
             let c = bytes[i];
             match c {
@@ -1562,8 +1849,12 @@ impl<'s> Parser<'s> {
                         i += if ansi_c && bytes[i] == b'\\' { 2 } else { 1 };
                     }
                     if i >= bytes.len() {
-                        return Err(unclosed(self, "quote"));
+                        return Err("quote");
                     }
+                }
+                b'"' if strings && bytes[i..].starts_with(b"\"\"\"") => {
+                    let close = self.src[i + 3..].find("\"\"\"").ok_or("quote")?;
+                    i += close + 5;
                 }
                 b'"' => {
                     i += 1;
@@ -1571,7 +1862,7 @@ impl<'s> Parser<'s> {
                         i += if bytes[i] == b'\\' { 2 } else { 1 };
                     }
                     if i >= bytes.len() {
-                        return Err(unclosed(self, "quote"));
+                        return Err("quote");
                     }
                 }
                 b'<' if bytes[i..].starts_with(b"<<") => {
@@ -1594,18 +1885,14 @@ impl<'s> Parser<'s> {
                     continue;
                 }
                 b'{' => depth += 1,
-                b'}' if depth == 0 => {
-                    let script = dedent(&self.src[start..i], None);
-                    self.pos = i + 1;
-                    return Ok(script);
-                }
+                b'}' if depth == 0 => return Ok(i),
                 b'}' => depth -= 1,
                 _ => {}
             }
             word_start = matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(');
             i += 1;
         }
-        Err(unclosed(self, "'{'"))
+        Err("'{'")
     }
 
     /// `"..."` with escapes, `'...'` without, or a `"""` block.
@@ -1672,10 +1959,17 @@ impl<'s> Parser<'s> {
     }
 
     fn line_col(&self, pos: usize) -> (usize, usize) {
-        let before = &self.src[..pos.min(self.src.len())];
-        let line = before.matches('\n').count() + 1;
-        let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
-        (line, col)
+        self.source.line_col(pos)
+    }
+
+    /// What was read since `start`.
+    fn place(&self, start: usize) -> Place {
+        Place {
+            source: Arc::clone(&self.source),
+            start,
+            end: self.pos,
+            outer: start,
+        }
     }
 
     fn declare(&self, file: &mut TaskFile, pos: usize, kind: DeclarationKind, path: &Path) {
@@ -1697,8 +1991,11 @@ impl<'s> Parser<'s> {
     }
 
     fn error_at(&self, pos: usize, message: impl std::fmt::Display) -> anyhow::Error {
-        let (line, col) = self.line_col(pos);
-        anyhow!("{}:{line}:{col}: {message}", self.path.display())
+        self.diagnostic(pos, message.to_string()).into()
+    }
+
+    fn diagnostic(&self, pos: usize, message: String) -> Diagnostic {
+        self.place(pos).error(pos, message)
     }
 }
 
@@ -1761,34 +2058,59 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+')
 }
 
+/// What a line in a task or template can start with, besides a template's name.
+pub const DIRECTIVES: &[&str] = &[
+    "desc",
+    "needs",
+    "lock",
+    "if",
+    "unless",
+    "ask",
+    "changed",
+    "sudo",
+    "terminal",
+    "manual",
+    "interactive",
+    "workdir",
+    "in",
+    "let",
+    "run",
+    "undo",
+    "keep",
+    "notice",
+    "file",
+    "directory",
+    "line",
+    "lines",
+    "setting",
+    "wait",
+    "else",
+];
+
+/// What a line outside tasks and templates can start with.
+const STATEMENTS: &[&str] = &[
+    "let",
+    "env",
+    "vars",
+    "secrets",
+    "age-key",
+    "include",
+    "shell",
+    "if",
+    "unless",
+    "ask",
+    "task",
+    "subtask",
+    "template",
+    "sudo",
+    "terminal",
+    "keep",
+    "manual",
+    "interactive",
+];
+
 fn is_keyword(word: &str) -> bool {
-    matches!(
-        word,
-        "desc"
-            | "needs"
-            | "lock"
-            | "if"
-            | "unless"
-            | "ask"
-            | "changed"
-            | "sudo"
-            | "terminal"
-            | "manual"
-            | "interactive"
-            | "workdir"
-            | "let"
-            | "run"
-            | "undo"
-            | "keep"
-            | "notice"
-            | "file"
-            | "directory"
-            | "line"
-            | "lines"
-            | "setting"
-            | "wait"
-            | "else"
-    )
+    DIRECTIVES.contains(&word)
 }
 
 /// `line` without a trailing `# comment`: a `#` at the start or after
@@ -1973,7 +2295,8 @@ fn load_vars_file(path: &Path, prefix: Option<&str>, file: &mut TaskFile) -> Res
     for (name, value) in values {
         let valid = !name.is_empty()
             && name.chars().all(crate::vars::is_var_char)
-            && !name.starts_with(crate::secrets::PREFIX);
+            && !name.starts_with(crate::secrets::PREFIX)
+            && !name.starts_with(ENV);
         if !valid {
             bail!("{}: invalid variable name {name:?}", path.display());
         }
@@ -2323,7 +2646,7 @@ mod tests {
         assert!(a.sudo);
         assert!(matches!(&a.source, FileSource::Inline(s) if s == "line one\n  indented {\n"));
         let Step::File(b) = &steps[1] else { panic!() };
-        assert_eq!(b.mode, Some(0o600));
+        assert_eq!(b.mode, Some(FileMode::Bits(0o600)));
         assert!(matches!(&b.source, FileSource::Inline(s) if s == "x\ty\n"));
         let Step::File(c) = &steps[2] else { panic!() };
         assert!(matches!(&c.source, FileSource::Copy(s) if s == "/tmp/c.conf"));
@@ -2376,8 +2699,13 @@ mod tests {
         assert!(matches!(&steps[1], Step::Block(b) if matches!(&b.guards[0], Guard::Ask(_))));
         let Step::File(x) = &steps[2] else { panic!() };
         assert_eq!(
-            (x.owner.as_deref(), x.mode, x.encoding, x.raw),
-            (Some("root:wheel"), Some(0o640), Encoding::Utf16Le, false)
+            (x.owner.as_deref(), x.mode.clone(), x.encoding, x.raw),
+            (
+                Some("root:wheel"),
+                Some(FileMode::Bits(0o640)),
+                Encoding::Utf16Le,
+                false
+            )
         );
         let Step::File(y) = &steps[3] else { panic!() };
         assert!(y.raw);
@@ -2715,5 +3043,43 @@ mod tests {
         assert_eq!(block.workdir.as_deref(), Some("{{ tmp }}"));
         let err = parse_err("task x {\n workdir \"a\"\n workdir \"b\"\n}\n");
         assert!(err.contains("'workdir' is given twice"), "{err}");
+    }
+
+    #[test]
+    fn in_blocks_and_option_values() {
+        let file = parse(
+            "task t {\n in \"a\" { # why\n  keep\n  file \"x\" owner {{ u }}:g mode {{ m }} from \"files/\"\n  file \"y\" owner \"{{ u }}:g\" mode 0640 from \"f\"\n }\n}\n",
+        );
+        let Step::Block(block) = &file.tasks["t"].body.steps[0] else {
+            panic!()
+        };
+        assert_eq!(block.workdir.as_deref(), Some("a"));
+        assert!(block.keep && block.is_plain());
+        let files: Vec<&FileStep> = block
+            .steps
+            .iter()
+            .map(|s| match s {
+                Step::File(f) => f.as_ref(),
+                _ => panic!("{s:?}"),
+            })
+            .collect();
+        assert_eq!(files[0].owner.as_deref(), Some("{{ u }}:g"));
+        assert_eq!(files[1].owner, files[0].owner);
+        assert_eq!(files[0].mode, Some(FileMode::Text("{{ m }}".into())));
+        assert_eq!(files[1].mode, Some(FileMode::Bits(0o640)));
+        assert!(files[0].mirror && !files[1].mirror);
+        for (source, error) in [
+            ("in \"a\"\n", "expected '{'"),
+            ("in \"a\" {\n  workdir \"b\"\n }\n", "gives it twice"),
+            ("in \"a\" {\n } else {\n }\n", "only follows an `if`"),
+            ("file \"x\" mode {{ m \"y\"\n", "unclosed '{{'"),
+            ("file \"x\" mode \"y\"\n", "invalid octal mode 'y'"),
+            ("file \"x\" owner a: \"y\"\n", "expected a group"),
+            ("file \"x\" owner :a \"y\"\n", "expected a user"),
+        ] {
+            let err = parse_err(&format!("task t {{\n {source}}}\n"));
+            assert!(err.contains(error), "{source}: {err}");
+        }
+        assert!(parse_err("template in {\n run true\n}\n").contains("is a keyword"));
     }
 }

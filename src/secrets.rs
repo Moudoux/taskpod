@@ -13,7 +13,7 @@
 //! when the key file carries everything the plugin needs.
 
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -96,6 +96,17 @@ impl Secrets {
 
     pub fn set_program(&mut self, program: impl Into<String>) {
         self.program = program.into();
+    }
+
+    pub fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    /// The names of the secrets, read without decrypting, or `None` when one
+    /// of the files doesn't say.
+    pub fn names(&self) -> Option<BTreeSet<String>> {
+        let names: Option<Vec<_>> = self.files.iter().map(|file| names_in(file)).collect();
+        Some(names?.into_iter().flatten().collect())
     }
 
     /// The value of `name` (without the `secrets.` prefix), decrypting the files if needed.
@@ -284,7 +295,51 @@ fn run_prompting(
     Ok(output.stdout)
 }
 
-/// Nested keys are joined with dots, list items are numbered from 0.
+/// The names in a sops file, without decrypting it: sops leaves keys readable.
+/// No value is kept or shown, encrypted or not. `None` when they can't be read.
+fn names_in(file: &Path) -> Option<BTreeSet<String>> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let mut names = BTreeSet::new();
+    match file.extension()?.to_str()? {
+        "yaml" | "yml" | "json" => {
+            let mut value: Value = serde_norway::from_str(&text).ok()?;
+            value.as_object_mut()?.remove("sops");
+            names_of("", &value, &mut names);
+        }
+        "env" => {
+            for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+                if let Some((name, _)) = line.split_once('=')
+                    && !name.starts_with("sops_")
+                {
+                    names.insert(name.trim().to_string());
+                }
+            }
+        }
+        // INI's sections and others: sops decides what the names are.
+        _ => return None,
+    }
+    Some(names)
+}
+
+/// The names [`flatten`] would give the values.
+fn names_of(prefix: &str, value: &Value, out: &mut BTreeSet<String>) {
+    let key = |k: &str| match prefix {
+        "" => k.to_string(),
+        _ => format!("{prefix}.{k}"),
+    };
+    match value {
+        Value::Object(map) => map.iter().for_each(|(k, v)| names_of(&key(k), v, out)),
+        Value::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                names_of(&key(&i.to_string()), v, out);
+            }
+        }
+        _ => {
+            out.insert(prefix.to_string());
+        }
+    }
+}
+
 /// Nested keys joined with dots under `prefix`, list items numbered from 0.
 pub(crate) fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, String>) {
     let key = |k: &str| {
@@ -332,6 +387,24 @@ mod tests {
             pairs,
             [("a", "x"), ("b.c", "1"), ("b.d.0", "true"), ("b.d.1", "")]
         );
+    }
+
+    #[test]
+    fn names_without_decrypting() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            std::fs::write(dir.path().join(name), text).unwrap();
+            names_in(&dir.path().join(name)).map(|n| n.into_iter().collect::<Vec<_>>().join(" "))
+        };
+        let yaml = "wifi:\n  password: ENC[x]\nkeys:\n  - ENC[a]\n  - ENC[b]\nsops:\n  mac: x\n";
+        assert_eq!(
+            write("a.yaml", yaml).unwrap(),
+            "keys.0 keys.1 wifi.password"
+        );
+        assert_eq!(write("a.json", r#"{"a": "ENC", "sops": {}}"#).unwrap(), "a");
+        assert_eq!(write("a.env", "# x=1\nA=ENC\nsops_mac=x\n").unwrap(), "A");
+        assert_eq!(write("a.ini", "[x]\na = ENC\n"), None);
+        assert_eq!(write("b.yaml", "a: [\n"), None);
     }
 
     #[test]

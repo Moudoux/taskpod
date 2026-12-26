@@ -22,6 +22,12 @@ idempotent. Its main use is setting up an Arch system from
   Call arguments are split as written (`split_call`: quotes, `{{ }}`, `name=` for a parameter's name),
   then filled in by `CallArgs::new`; `Template::check_call` checks them.
   File encodings live here too.
+- `src/diag.rs`: `Place` (where a statement is, `Block::places`), `Diagnostic` (`file:line:col: message`)
+  and `did_you_mean`. The parser and `link()` collect mistakes instead of stopping (`Parser::recover` skips
+  the broken statement; `TaskFile::lost` has the names that went with it, so using them isn't reported too).
+- `src/check.rs`: `--check`, a walk of every task into the templates it calls, guards ignored. `Layer` mirrors
+  `Scope` (keep the two in step) and `resolve` fills in texts without running anything. Files that an
+  `include ... if` skips are read in another pass each. A new step or option with a text needs a `scan` here.
 - `src/vars.rs`: `{{ name }}` templating, scopes, lazy `$( )` and prompt variables, how commands are spawned.
 - `src/secrets.rs`: `{{ secrets.name }}` from sops files, decrypted on first use; `ui::redact`
   hides the values from everything printed (lines, spinners, diffs, errors). A script that holds one
@@ -31,6 +37,8 @@ idempotent. Its main use is setting up an Arch system from
 - `src/exec/step.rs`: running steps: shell, files (content/mode/owner, diffs; `url` downloads with curl,
   checked by sha256), settings, template calls (named parameters: `Template::arg_vars`) and inline
   blocks (`else`: `Block::otherwise`), a block's `workdir` (`TaskRun::in_workdir`) and `wait`.
+  `in "dir" {` is a block with only a `workdir` (`Block::is_plain`: its steps count as the task's own).
+  A `from` ending in `/` (`FileStep::mirror`) is worked out by `source_path`; `FileMode` is a mode, or its text with variables.
   `{{ tmp }}` is a lazy `Var::Tmp`, one per task run and template call (`vars::tmp_vars`). In an undo, `changed`
   reactions (`Block::is_reaction`) run again after the file/line/setting steps before them.
   With `--pull` (`Options::pull`, combined with the Run/DryRun/Diff mode) file steps are compared the
@@ -83,6 +91,7 @@ idempotent. Its main use is setting up an Arch system from
 - `editors/vscode/`: VS Code extension (TypeScript, built with bun). `src/index.ts` is its own
   line-based indexer of task files, separate from the Rust parser; update both when the syntax changes,
   along with the TextMate grammar, `src/docs.ts` and [Task.xml](Task.xml).
+  `src/diagnostics.ts` reads what `--check` prints; its patterns follow the messages in `src/check.rs`.
   `src/project.ts` tracks which workspace files include which, so an included file is read
   together with the files above it (lookups, diagnostics, and `--check` run from those files).
   Live checks: `src/live.ts` reads `--json` (no vscode imports, unit tested), `src/checks.ts` runs

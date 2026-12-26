@@ -7,8 +7,8 @@ use super::journal::{self, Entry, Owed, Previous};
 use super::target::{self, Current, DirState, describe};
 use super::{Mode, Outcome, Runner, StepKind, StepRecord, TaskReport, pull, sudo};
 use crate::ast::{
-    Block, CallArgs, Encoding, FileSource, FileStep, Guard, LinePlace, LineStep, SettingStep, Step,
-    Task, Template, WaitStep,
+    Block, CallArgs, Encoding, FileMode, FileSource, FileStep, Guard, LinePlace, LineStep,
+    SettingStep, Step, Task, Template, WaitStep,
 };
 use crate::parser::{check_passes, guard_passes};
 use crate::ui::{self, TaskLine, ui};
@@ -67,6 +67,9 @@ pub(crate) struct TaskRun<'r> {
     /// Whether the step running now, or one after it in the task, has a
     /// `changed` guard that a change has to reach.
     followed: bool,
+    /// For the plain block that runs next (`in "dir" {`), whose steps count as
+    /// the task's own: whether a step after it has a `changed` guard.
+    later: Option<bool>,
     /// Whether the journal says this task's `changed` steps have to run.
     owed: bool,
     /// Whether the journal says the subtasks have to run.
@@ -102,6 +105,7 @@ impl<'r> TaskRun<'r> {
             changed: false,
             changed_before: false,
             followed: false,
+            later: None,
             owed: false,
             subtasks_owed: false,
             terminal: 0,
@@ -435,15 +439,22 @@ impl<'r> TaskRun<'r> {
     }
 
     fn block_steps(&mut self, block: &'r Block, scope: &Scope, depth: usize) -> Result<()> {
+        // The task's own steps, and the ones of plain blocks in it.
+        let own = match self.later.take() {
+            _ if depth == 0 => Some(false),
+            later => later,
+        };
         for (i, step) in block.steps.iter().enumerate() {
-            // Only the task's own steps are at depth 0.
-            if depth == 0 {
+            if let Some(after) = own {
                 let file = self.runner.file;
-                self.followed = block.steps[i..].iter().any(|s| file.has_changed(s));
+                let later = after || block.steps[i + 1..].iter().any(|s| file.has_changed(s));
+                self.followed = later || file.has_changed(step);
                 // The last `changed` step ran: a failure after it owes nothing.
                 if !self.followed && self.owed && !self.checking() {
                     self.forget_owed()?;
                 }
+                let plain = matches!(step, Step::Block(inner) if inner.is_plain());
+                self.later = plain.then_some(later);
             }
             let result = self.step(step, scope, depth);
             // Checks with `--no-secrets` go on past steps that need secrets.
@@ -483,10 +494,7 @@ impl<'r> TaskRun<'r> {
                 self.remove_tmp(&tmp, result)
             }
             Step::Block(inner) => {
-                let label = inner
-                    .guards
-                    .first()
-                    .map_or_else(|| "block".into(), Guard::describe);
+                let label = inner.label();
                 let label = scope.expand(&label).unwrap_or(label);
                 self.nested(inner, scope, depth, &label)
             }
@@ -796,10 +804,9 @@ impl<'r> TaskRun<'r> {
                 read = Some(current);
                 bytes
             }
-            _ => file_content(file, scope, source_dir(file, &ctx.dir))
-                .with_context(|| format!("file {shown}"))?,
+            _ => file_content(file, scope, &path).with_context(|| format!("file {shown}"))?,
         };
-        let mode = file.mode.unwrap_or(if content.starts_with(b"#!") {
+        let mode = file_mode(file, scope)?.unwrap_or(if content.starts_with(b"#!") {
             0o755
         } else {
             0o644
@@ -946,7 +953,8 @@ impl<'r> TaskRun<'r> {
             bail!("directory {}: needs `from` a directory", file.path);
         };
         let join = |base: &str, name: &str| format!("{}/{name}", base.trim_end_matches('/'));
-        let dir = copy_source(source, scope, source_dir(file, &self.runner.file.ctx.dir))?;
+        let path = self.target(&scope.expand(&file.path)?);
+        let dir = source_path(file, source, scope, &path)?;
         let mut names = Vec::new();
         list_files(&dir, "", &mut names)
             .with_context(|| format!("failed to list {}", dir.display()))?;
@@ -959,7 +967,12 @@ impl<'r> TaskRun<'r> {
             let step = FileStep {
                 path: join(&file.path, &name),
                 dir: false,
-                source: FileSource::Copy(join(source, &name)),
+                // One that mirrors finds each file by its path.
+                source: FileSource::Copy(if file.mirror {
+                    source.clone()
+                } else {
+                    join(source, &name)
+                }),
                 ..file.clone()
             };
             self.file(&step, scope, depth)?;
@@ -978,7 +991,7 @@ impl<'r> TaskRun<'r> {
         let task = self.task.name.clone();
         let path = self.target(&scope.expand(&file.path)?);
         let label = format!("directory {}", path.display());
-        let mode = file.mode.unwrap_or(0o755);
+        let mode = file_mode(file, scope)?.unwrap_or(0o755);
         let owner = file.owner.as_deref().map(|o| scope.expand(o)).transpose()?;
         let root = file.sudo || owner.is_some();
         // Nothing to pull: the step holds no content.
@@ -2287,7 +2300,7 @@ impl<'r> TaskRun<'r> {
             _ => file.encoding,
         };
         if system != content {
-            match pull_content(file, encoding, scope, source_dir(file, &ctx.dir), &system) {
+            match pull_content(file, encoding, scope, path, &system) {
                 Ok(pulled) => {
                     if let Some(edit) = pulled.edit {
                         edits.push(edit);
@@ -2305,11 +2318,23 @@ impl<'r> TaskRun<'r> {
         }
         if let Some((current, current_owner)) = target::stat(ctx, &self.task.name, path, as_root)? {
             if current != mode {
+                let pulled = format!("{current:o}");
                 match &file.origin.mode {
-                    Some(span) => edits.push(replace(file, span, &format!("{current:o}"))),
-                    None => inserted.push_str(&format!(" mode {current:o}")),
+                    Some(span) if span.text.contains("{{") => notes.push(
+                        style(format!(
+                            "mode is {pulled}, not {mode:o}; not pulled, the step's mode uses variables"
+                        ))
+                        .yellow()
+                        .to_string(),
+                    ),
+                    span => {
+                        match span {
+                            Some(span) => edits.push(replace(file, span, &requote(span, &pulled))),
+                            None => inserted.push_str(&format!(" mode {pulled}")),
+                        }
+                        parts.push(format!("mode {mode:o} → {pulled}"));
+                    }
                 }
-                parts.push(format!("mode {mode:o} → {current:o}"));
             }
             if let Some(wanted) = owner
                 && !owner_matches(&current_owner, wanted)
@@ -2329,11 +2354,7 @@ impl<'r> TaskRun<'r> {
                         .to_string(),
                     ),
                     Some(span) => {
-                        let text = match span.text.chars().next() {
-                            Some(q @ ('"' | '\'')) => format!("{q}{pulled}{q}"),
-                            _ => pulled.to_string(),
-                        };
-                        edits.push(replace(file, span, &text));
+                        edits.push(replace(file, span, &requote(span, pulled)));
                         parts.push(format!("owner {wanted} → {pulled}"));
                     }
                     None => {}
@@ -2538,7 +2559,7 @@ fn pull_content(
     file: &FileStep,
     encoding: Encoding,
     scope: &Scope,
-    dir: &Path,
+    path: &Path,
     system: &[u8],
 ) -> Result<Pulled> {
     let decode = |bytes: &[u8]| {
@@ -2550,7 +2571,7 @@ fn pull_content(
         FileSource::Empty => bail!("a directory without `from` has nothing to pull"),
         FileSource::Url { .. } => bail!("a downloaded file has nothing to pull"),
         FileSource::Copy(source) if file.template => {
-            let source = copy_source(source, scope, dir)?;
+            let source = source_path(file, source, scope, path)?;
             let template = std::fs::read_to_string(&source)
                 .with_context(|| format!("failed to read {}", source.display()))?;
             let mapped = pull::map_back(&template, scope, &decode(system)?)
@@ -2572,7 +2593,7 @@ fn pull_content(
             })
         }
         FileSource::Copy(source) => {
-            let source = copy_source(source, scope, dir)?;
+            let source = source_path(file, source, scope, path)?;
             let bytes = if file.raw {
                 system.to_vec()
             } else {
@@ -2631,6 +2652,14 @@ fn replace(file: &FileStep, span: &crate::ast::Span, text: &str) -> pull::Edit {
     }
 }
 
+/// A new option value, quoted like the one it replaces.
+fn requote(span: &crate::ast::Span, value: &str) -> String {
+    match span.text.chars().next() {
+        Some(q @ ('"' | '\'')) => format!("{q}{value}{q}"),
+        _ => value.to_string(),
+    }
+}
+
 /// The encoding to pull for a step whose system file is `system`, if it isn't
 /// the step's. Only clear cases: a byte order mark that differs, or text the
 /// step's encoding can't hold.
@@ -2685,24 +2714,52 @@ fn content_difference(old: &[u8], new: &[u8], encoding: Option<Encoding>) -> Str
     }
 }
 
-/// Where a step's relative `from` paths start: the directory of the task
-/// file it's written in, which may be an included one. Paths without
-/// variables were already made absolute by the parser; this is for the others.
-fn source_dir<'a>(file: &'a FileStep, main: &'a Path) -> &'a Path {
-    file.origin
+/// Where a step's `from` file (or directory) is, for the step's file at
+/// `path` on the machine being configured.
+fn source_path(file: &FileStep, source: &str, scope: &Scope, path: &Path) -> Result<PathBuf> {
+    // Relative ones start at the task file the step is written in, which may
+    // be an included one. The parser made those without variables absolute.
+    let dir = file
+        .origin
         .file
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(main)
+        .unwrap_or(&scope.ctx.dir);
+    let source = dir.join(expand_tilde(&scope.expand(source)?));
+    if !file.mirror {
+        return Ok(source);
+    }
+    let home = scope.ctx.home();
+    let inside = mirrored(path, home.as_deref()).ok_or_else(|| {
+        anyhow!(
+            "{} isn't an absolute path, so it has no place in {}",
+            path.display(),
+            source.display()
+        )
+    })?;
+    Ok(source.join(inside))
 }
 
-/// Where a `from` file is.
-fn copy_source(source: &str, scope: &Scope, dir: &Path) -> Result<PathBuf> {
-    let source = PathBuf::from(expand_tilde(&scope.expand(source)?));
-    Ok(if source.is_absolute() {
-        source
-    } else {
-        dir.join(source)
+/// Where `from "files/"` has the file for a path: `etc/x` for `/etc/x`, and
+/// `home/x` for one in the home directory.
+pub(crate) fn mirrored(path: &Path, home: Option<&str>) -> Option<PathBuf> {
+    let path = crate::check::clean(path);
+    let home = home.map(Path::new).filter(|h| *h != Path::new("/"));
+    if let Some(inside) = home.and_then(|home| path.strip_prefix(home).ok()) {
+        return Some(Path::new("home").join(inside));
+    }
+    Some(path.strip_prefix("/").ok()?.to_path_buf())
+}
+
+/// A step's permission bits, if it gives them.
+fn file_mode(file: &FileStep, scope: &Scope) -> Result<Option<u32>> {
+    Ok(match &file.mode {
+        None => None,
+        Some(FileMode::Bits(bits)) => Some(*bits),
+        Some(FileMode::Text(text)) => Some(
+            FileMode::parse(&scope.expand(text)?)
+                .map_err(|e| anyhow!("{e}, from `mode {text}`, for {}", file.path))?,
+        ),
     })
 }
 
@@ -2946,14 +3003,14 @@ pub(crate) fn list_files(dir: &Path, prefix: &str, names: &mut Vec<String>) -> R
 }
 
 /// The bytes a file step writes, for content that isn't downloaded:
-/// [`TaskRun::file`] downloads `url` files itself, once it knows they differ.
-fn file_content(file: &FileStep, scope: &Scope, dir: &Path) -> Result<Vec<u8>> {
+/// `path` is where it's written. [`TaskRun::file`] downloads `url` files itself, once it knows they differ.
+fn file_content(file: &FileStep, scope: &Scope, path: &Path) -> Result<Vec<u8>> {
     match &file.source {
         FileSource::Empty => bail!("a directory without `from` has no content"),
         FileSource::Url { .. } => bail!("a downloaded file's content comes from its url"),
         FileSource::Inline(text) => file.encoding.encode(&scope.expand(text)?),
         FileSource::Copy(source) => {
-            let source = copy_source(source, scope, dir)?;
+            let source = source_path(file, source, scope, path)?;
             if source.is_dir() {
                 bail!(
                     "{} is a directory, copy it with `directory` instead of `file`",

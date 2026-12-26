@@ -41,7 +41,7 @@ taskpod FILE -l            # list tasks
 taskpod FILE -g            # task graph: each task with what runs before it (with -r: only those)
 taskpod FILE -g dot        # the graph for Graphviz (| dot -Tsvg > tasks.svg), or -g mermaid
 taskpod FILE --sources     # every file it reads (includes, env, secrets, `from` files) and secrets used, by file
-taskpod FILE --check       # check the file for errors
+taskpod FILE --check       # find mistakes: unknown names, missing files, unused variables
 taskpod FILE --secrets s.yaml  # secrets for {{ secrets.name }}, see below
 taskpod FILE -s a          # skip task a
 taskpod FILE -j 4          # at most 4 tasks at once (default: one per CPU, at most 6 with -H)
@@ -106,7 +106,8 @@ takes everything without asking.
   for you to edit by hand, so values never end up in your task files. Lines
   holding a secret value are never pulled, wherever they are.
 - A different mode updates (or adds) the step's `mode`, and a different owner
-  the step's `owner` (when it has one). A file in another encoding (a different
+  the step's `owner` (when it has one). One written with a `{{ variable }}` is
+  left alone, with a note. A file in another encoding (a different
   byte order mark, or text the step's encoding can't hold) updates or adds
   `encoding`. Files missing on the system are left alone.
 
@@ -179,6 +180,30 @@ parent, and inside a task the steps run last first.
 - **Checks**: an `if` still says where a task applies; an `unless` says when
   there's something to undo, since its check passes when the task is done.
 
+## Checking a task file
+
+`taskpod FILE --check` finds mistakes before anything runs, and reports all of
+them at once, with their place and a suggestion:
+
+```
+error: main.task:12:17: unknown variable 'versions.uv.versoin', did you mean `versions.uv.version`?
+```
+
+It looks at every task, whatever its guards say, and at the files a `template`
+step fills in. Errors are syntax mistakes, unknown tasks, templates, variables
+and secrets, and `from` files that don't exist. Warnings, which don't make it
+fail, are variables, parameters and templates nothing uses, two tasks that
+write the same path differently, and environment variables that aren't set
+here. Files outside the main file's directory may be shared with other task
+files, so what's unused in them isn't reported.
+
+It decrypts nothing (sops leaves the names of secrets readable) and doesn't
+connect to other machines. The only commands it runs are the checks of
+`include ... if`, and it reads the files those skip too.
+
+Environment variables are `{{ env.NAME }}`. Up to 0.24, an unknown `{{ NAME }}`
+was looked up in the environment too, so a typo could go unnoticed.
+
 ## Remote machines
 
 `taskpod main.task --host pi@raspberrypi` (or a `Host` from `~/.ssh/config`)
@@ -232,6 +257,22 @@ task gitea {
 
 Nested keys join with dots, after the name given with `as`. Values are used
 as written. In VS Code, Ctrl+click on a variable goes to its key in the file.
+
+A source that ends in `/` has the step's own path under it, with the home
+directory as `home`, and `in` runs steps in a directory, where their relative
+paths start too. So with `files/` laid out like the machine, this copies
+`files/home/gitea/compose.yaml`:
+
+```sh
+task gitea {
+    in "~/gitea" {
+        file "compose.yaml" template from "files/"
+        changed run docker compose up -d
+    }
+}
+```
+
+`mode` and `owner` can hold variables too, as in `owner {{ user }}:app mode {{ bits }}`.
 
 ## Secrets
 

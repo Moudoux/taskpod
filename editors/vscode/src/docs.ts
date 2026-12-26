@@ -243,6 +243,13 @@ export const KEYWORDS: Record<string, KeywordDoc> = {
     syntax: 'workdir "build"',
     snippet: 'workdir "${1:dir}"',
   },
+  in: {
+    places: ["body"],
+    summary:
+      "A block whose steps run in a directory, and whose relative paths start there: `file \"compose.yml\"` in `in \"~/app\" {` is `~/app/compose.yml`. A relative one starts at the directory around it. The steps count as the task's own, so `changed` in it also follows changes before it. The directory may be made by its first `file` step.",
+    syntax: 'in "~/stacks/app" {\n    file "compose.yml" template from "files/"\n    changed run docker compose up -d\n}',
+    snippet: 'in "${1:~/dir}" {\n\t$0\n}',
+  },
   run: {
     places: ["body"],
     summary:
@@ -335,13 +342,13 @@ export const KEYWORDS: Record<string, KeywordDoc> = {
   },
   mode: {
     places: ["file"],
-    summary: "Permission bits in octal. Default 644, or 755 for content starting with `#!`.",
+    summary: "Permission bits in octal, or a `{{ variable }}` holding them. Default 644, or 755 for content starting with `#!`. `--pull` leaves one with a variable alone.",
     syntax: "mode 600",
     snippet: "mode ${1:644}",
   },
   owner: {
     places: ["file"],
-    summary: "Owner as `user` or `user:group`. Checked against the current file, and set with `sudo install`.",
+    summary: "Owner as `user` or `user:group`, which can have `{{ variables }}`. Checked against the current file, and set with `sudo install`.",
     syntax: "owner root:root",
     snippet: "owner ${1:root}",
   },
@@ -367,8 +374,8 @@ export const KEYWORDS: Record<string, KeywordDoc> = {
   from: {
     places: ["file"],
     summary:
-      "Copy the content from a file, relative to this task file, or for `directory`, every file in a directory. Ctrl+click to open a file.",
-    syntax: 'from "files/etc/logid.cfg"',
+      "Copy the content from a file, relative to this task file, or for `directory`, every file in a directory. A source that ends in `/` has the step's own path under it: with `from \"files/\"`, `/etc/x` is `files/etc/x` and `~/x` is `files/home/x`. Ctrl+click to open a file.",
+    syntax: 'file "/etc/logid.cfg" sudo from "files/"\nfile "/etc/logid.cfg" sudo from "files/etc/logid.cfg"',
     snippet: 'from "${1:path}"',
   },
   of: {

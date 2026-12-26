@@ -6,8 +6,8 @@
 //! written, and secrets by name, without decrypting anything.
 
 use crate::ast::{
-    Block, DeclarationKind, FileSource, Guard, LinePlace, Step, Task, TaskFile, Template,
-    split_call,
+    Block, DeclarationKind, FileMode, FileSource, FileStep, Guard, LinePlace, Step, Task, TaskFile,
+    Template, split_call,
 };
 use crate::vars::{Var, Vars, expand_tilde};
 use std::collections::{BTreeSet, HashSet};
@@ -61,23 +61,7 @@ pub(super) fn certain_secrets(file: &TaskFile, task: &Task) -> BTreeSet<String> 
     };
     let layers = [&task.vars, &file.vars];
     let mut found = Found::default();
-    for step in &task.body.steps {
-        match step {
-            Step::Run(text) => found.scan(text, &layers),
-            Step::Line(line) => found.scan(&line.text, &layers),
-            Step::Setting(setting) => found.scan(&setting.value, &layers),
-            Step::File(file) => match &file.source {
-                FileSource::Inline(text) => found.scan(text, &layers),
-                FileSource::Copy(source) if file.template => {
-                    for text in sources.templated(source, file.dir) {
-                        found.scan(&text, &layers);
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
+    sources.certain(&task.body, &layers, task.workdir.as_deref(), &mut found);
     found.secrets
 }
 
@@ -123,6 +107,32 @@ impl<'a> Sources<'a> {
             .unwrap_or(path)
             .display()
             .to_string()
+    }
+
+    /// See [`certain_secrets`]: a block that always runs is the task's own.
+    fn certain(&self, block: &Block, layers: &[&Vars], cwd: Option<&str>, found: &mut Found) {
+        for step in &block.steps {
+            match step {
+                Step::Run(text) => found.scan(text, layers),
+                Step::Line(line) => found.scan(&line.text, layers),
+                Step::Setting(setting) => found.scan(&setting.value, layers),
+                Step::File(file) => match &file.source {
+                    FileSource::Inline(text) => found.scan(text, layers),
+                    FileSource::Copy(source) if file.template => {
+                        let source = mirror(file, source, cwd);
+                        for text in self.templated(&source, file.dir) {
+                            found.scan(&text, layers);
+                        }
+                    }
+                    _ => {}
+                },
+                Step::Block(inner) if inner.is_plain() => {
+                    let cwd = inside(cwd, inner);
+                    self.certain(inner, layers, cwd.as_deref(), found);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// What one task file declares and its tasks, in the order written.
@@ -176,12 +186,12 @@ impl<'a> Sources<'a> {
         for text in task.desc.iter().chain(&task.workdir) {
             found.scan(text, &layers);
         }
-        self.block(&task.body, &layers, &mut found);
+        self.block(&task.body, &layers, task.workdir.as_deref(), &mut found);
         let manual = if task.manual { " [manual]" } else { "" };
         found.into_node(format!("task {}{manual}", task.name))
     }
 
-    fn block(&self, block: &'a Block, layers: &[&'a Vars], found: &mut Found) {
+    fn block(&self, block: &'a Block, layers: &[&'a Vars], cwd: Option<&str>, found: &mut Found) {
         for guard in &block.guards {
             match guard {
                 Guard::If(check) | Guard::Unless(check) => found.scan(&check.text, layers),
@@ -192,6 +202,8 @@ impl<'a> Sources<'a> {
         if let Some(dir) = &block.workdir {
             found.scan(dir, layers);
         }
+        let cwd = inside(cwd, block);
+        let cwd = cwd.as_deref();
         for step in &block.steps {
             match step {
                 Step::Run(text) | Step::Undo(text) | Step::Notice(text) => {
@@ -212,13 +224,18 @@ impl<'a> Sources<'a> {
                     }
                 }
                 Step::File(file) => {
-                    for text in std::iter::once(&file.path).chain(&file.owner) {
+                    let mode = match &file.mode {
+                        Some(FileMode::Text(text)) => Some(text),
+                        _ => None,
+                    };
+                    for text in std::iter::once(&file.path).chain(&file.owner).chain(mode) {
                         found.scan(text, layers);
                     }
                     match &file.source {
                         FileSource::Inline(text) => found.scan(text, layers),
                         FileSource::Copy(source) => {
                             found.scan(source, layers);
+                            let source = &mirror(file, source, cwd);
                             if file.template {
                                 for text in self.templated(source, file.dir) {
                                     found.scan(&text, layers);
@@ -262,7 +279,7 @@ impl<'a> Sources<'a> {
                     for default in left_out(template, args) {
                         inner.scan(default, &layers);
                     }
-                    self.block(&template.body, &layers, &mut inner);
+                    self.block(&template.body, &layers, cwd, &mut inner);
                     let call = format!("{} {args}", template.name);
                     let label = format!(
                         "template {} ({})",
@@ -272,9 +289,9 @@ impl<'a> Sources<'a> {
                     found.nodes.extend(inner.into_node(label));
                 }
                 Step::Block(inner) => {
-                    self.block(inner, layers, found);
+                    self.block(inner, layers, cwd, found);
                     if let Some(other) = &inner.otherwise {
-                        self.block(other, layers, found);
+                        self.block(other, layers, cwd, found);
                     }
                 }
             }
@@ -304,7 +321,7 @@ impl<'a> Sources<'a> {
     /// A `from` source, with how many files a directory has.
     fn copy(&self, source: &str, dir: bool) -> String {
         if source.contains("{{") {
-            return source.to_string();
+            return self.show(Path::new(source));
         }
         let path = PathBuf::from(expand_tilde(source));
         let path = if path.is_absolute() {
@@ -333,6 +350,41 @@ impl<'a> Sources<'a> {
             Some((path, line)) => format!("{}:{line}", self.show(Path::new(path))),
             None => origin.to_string(),
         }
+    }
+}
+
+/// The directory a block's steps run in, as written.
+fn inside(cwd: Option<&str>, block: &Block) -> Option<String> {
+    match &block.workdir {
+        Some(dir) => join(cwd, dir),
+        None => cwd.map(String::from),
+    }
+}
+
+/// `path` from `cwd`, both as written; `None` for one from the directory
+/// commands run in by default.
+fn join(cwd: Option<&str>, path: &str) -> Option<String> {
+    let path = match path.strip_prefix("{{") {
+        Some(rest) => match rest.split_once("}}") {
+            Some((name, rest)) if name.trim() == "home" => format!("~{rest}"),
+            _ => return None,
+        },
+        None => path.to_string(),
+    };
+    if path.starts_with(['/', '~']) {
+        return Some(path);
+    }
+    Some(format!("{}/{path}", cwd?.trim_end_matches('/')))
+}
+
+/// A step's source, with the file it mirrors (`from "files/"`) as written,
+/// if that's known.
+fn mirror(file: &FileStep, source: &str, cwd: Option<&str>) -> String {
+    let path = file.mirror.then(|| join(cwd, &file.path)).flatten();
+    let home = crate::vars::home_dir();
+    match path.and_then(|p| super::mirrored(Path::new(&expand_tilde(&p)), home.as_deref())) {
+        Some(inside) => format!("{}/{}", source.trim_end_matches('/'), inside.display()),
+        None => source.to_string(),
     }
 }
 
@@ -493,5 +545,30 @@ mod tests {
         );
         assert!(!tree.contains("task fonts"), "{tree}");
         assert!(tree.contains("task ssh"), "{tree}");
+    }
+
+    #[test]
+    fn mirrored_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("files/home/app")).unwrap();
+        std::fs::write(root.join("files/home/app/a"), "{{ secrets.x }}").unwrap();
+        let file = parse_str(
+            "template t(name) {\n in \"~/{{ name }}\" {\n  file \"b\" from \"files/\"\n }\n}\n\
+             task t {\n in \"~/app\" {\n  file \"a\" template from \"files/\"\n }\n file \"{{ home }}/c\" from \"files/\"\n t x\n}\n",
+            root,
+        )
+        .unwrap();
+        let tree = render(&file, &["t".to_string()], &Extra::default());
+        for line in [
+            "files/home/app/a → a",
+            "files/home/c (missing) → {{ home }}/c",
+            "files/home/{{ name }}/b → b",
+            "secrets: x",
+        ] {
+            assert!(tree.contains(line), "{line}: {tree}");
+        }
+        let certain = certain_secrets(&file, &file.tasks["t"]);
+        assert_eq!(certain.into_iter().collect::<Vec<_>>(), ["x"]);
     }
 }

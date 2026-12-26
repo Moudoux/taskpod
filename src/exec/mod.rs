@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, RwLock, mpsc};
 use std::time::Instant;
 use step::TaskRun;
+pub(crate) use step::{list_files, mirrored};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mode {

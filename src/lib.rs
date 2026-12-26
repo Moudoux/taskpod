@@ -1,4 +1,6 @@
 pub mod ast;
+pub mod check;
+pub mod diag;
 pub mod exec;
 pub mod parser;
 pub mod remote;

@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
+import { needsIncluder, parseProblems, quotedName } from "./diagnostics";
 import { BUILTIN_VARS, ENCODINGS, FILE_OPTIONS, KEYWORDS, keywordMarkdown, type Place } from "./docs";
 import { LiveChecks, REPORT_SCHEME } from "./checks";
 import { type Index, type RefKind, parse, resolveVar, symbolAt } from "./index";
@@ -329,7 +330,7 @@ class Provider
         else if (fileVarDoc(files, symbol.name)) markdown = fileVarDoc(files, symbol.name);
         else if (BUILTIN_VARS[symbol.name]) markdown = `**${symbol.name}** (built in): ${BUILTIN_VARS[symbol.name]}`;
         else if (/^\d+$/.test(symbol.name)) markdown = `**${symbol.name}**: word ${symbol.name} of the template call's arguments.`;
-        else if (process.env[symbol.name] !== undefined) markdown = `**${symbol.name}**: environment variable`;
+        else if (symbol.name.startsWith(ENV)) markdown = `**${symbol.name}**: environment variable of the machine taskpod runs on`;
         else markdown = `**${symbol.name}**: not defined`;
       }
       if (markdown) return new vscode.Hover(new vscode.MarkdownString(markdown));
@@ -474,6 +475,9 @@ class Provider
         item.documentation = doc;
         items.push(item);
       }
+      const env = new vscode.CompletionItem(ENV, vscode.CompletionItemKind.Constant);
+      env.detail = "an environment variable, like env.HOME";
+      items.push(env);
       return items;
     }
     if (info.context === "shell" || info.context === "string") return [];
@@ -563,7 +567,9 @@ function snippet(label: string, body: string, detail: string): vscode.Completion
 
 // ---- Diagnostics -------------------------------------------------------------
 
-const KNOWN_VAR = (name: string) => isSecret(name) || BUILTIN_VARS[name] !== undefined || /^\d+$/.test(name) || process.env[name] !== undefined;
+const KNOWN_VAR = (name: string) => isSecret(name) || BUILTIN_VARS[name] !== undefined || /^\d+$/.test(name) || name.startsWith(ENV);
+/** `{{ env.HOME }}` is an environment variable. */
+const ENV = "env.";
 
 function lint(document: vscode.TextDocument): vscode.Diagnostic[] {
   const files = project(document);
@@ -583,7 +589,7 @@ function lint(document: vscode.TextDocument): vscode.Diagnostic[] {
     if (ref.kind === "template" && !templates.has(ref.name)) add(ref, `Unknown directive or template '${ref.name}'`);
     if (ref.kind === "var" && isSecret(ref.name) && secrets.length && !secretNames.has(ref.name)) {
       const where = secrets.map((f) => path.basename(f.uri.fsPath)).join(", ");
-      add(ref, `No secret '${ref.name.slice(SECRETS.length)}' in ${where}`, vscode.DiagnosticSeverity.Warning);
+      add(ref, `No secret '${ref.name.slice(SECRETS.length)}' in ${where}`);
     }
     if (ref.kind === "var") {
       const owner = index.lines[ref.line]?.owner;
@@ -591,9 +597,9 @@ function lint(document: vscode.TextDocument): vscode.Diagnostic[] {
       const inTemplate = index.lines[ref.line]?.ownerKind === "template" && ref.name === "args";
       const missing = local || globals.has(ref.name) ? [] : missingFromVarFiles(files, ref.name);
       if (missing.length) {
-        add(ref, `No '${ref.name}' in ${missing.map((f) => path.basename(f.uri.fsPath)).join(", ")}`, vscode.DiagnosticSeverity.Warning);
+        add(ref, `No '${ref.name}' in ${missing.map((f) => path.basename(f.uri.fsPath)).join(", ")}`);
       } else if (!local && !globals.has(ref.name) && !KNOWN_VAR(ref.name) && !inTemplate) {
-        add(ref, `Unknown variable '${ref.name}', it isn't defined and isn't an environment variable here`, vscode.DiagnosticSeverity.Warning);
+        add(ref, `Unknown variable '${ref.name}', it isn't defined${process.env[ref.name] === undefined ? "" : `, did you mean \`${ENV}${ref.name}\`?`}`);
       }
     }
   }
@@ -612,21 +618,22 @@ function lint(document: vscode.TextDocument): vscode.Diagnostic[] {
   return diagnostics;
 }
 
-/** `taskpod --check` errors that only mean a name is defined in a file that includes this one. */
-const NEEDS_INCLUDER = /needs unknown task '|unknown directive or template '/;
-
 /**
  * Errors from `taskpod --check`, which knows the full language. An included file is
  * also checked from the files that include it, since on its own it may use tasks and
- * templates they define: of its own check, only errors that don't depend on them count.
+ * names they define, and they may use what it defines: of its own check, only what doesn't
+ * depend on them counts. What `lint` already shows is left out.
  */
 async function check(document: vscode.TextDocument): Promise<vscode.Diagnostic[]> {
   const roots = graph.roots(document.uri.fsPath);
   const own = await checkFrom(document.uri.fsPath, document, true);
-  if (!roots.length) return own;
   const fromRoots = (await Promise.all(roots.map((root) => checkFrom(root, document, false)))).flat();
+  const linted = lint(document);
   const seen = new Set<string>();
-  return [...own.filter((d) => !NEEDS_INCLUDER.test(d.message)), ...fromRoots].filter((d) => {
+  return [...own.filter((d) => !roots.length || !needsIncluder(d.message)), ...fromRoots].filter((d) => {
+    const name = quotedName(d.message);
+    if (linted.some((l) => l.range.start.line === d.range.start.line && l.message === d.message)) return false;
+    if (name && linted.some((l) => l.range.start.line === d.range.start.line && quotedName(l.message) === name)) return false;
     const key = `${d.range.start.line}:${d.message}`;
     return !seen.has(key) && seen.add(key);
   });
@@ -637,25 +644,23 @@ function checkFrom(target: string, document: vscode.TextDocument, others: boolea
   const binary = vscode.workspace.getConfiguration("taskpod").get("path", "taskpod");
   return new Promise((resolve) => {
     execFile(binary, [target, "--check"], { env: { ...process.env, NO_COLOR: "1" }, timeout: 10_000 }, (error, _stdout, stderr) => {
-      if (!error) return resolve([]);
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return resolve([]);
+      if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return resolve([]);
       const diagnostics: vscode.Diagnostic[] = [];
-      for (const line of stderr.split("\n")) {
-        const m = line.match(/^error: (.+?):(\d+)(?::(\d+))?: (.*)$/);
-        if (!m) continue;
-        const [, file, row, col, message] = m;
-        if (path.resolve(file) !== path.resolve(document.uri.fsPath)) {
-          if (!others) continue;
-          const at = new vscode.Range(0, 0, 0, 0);
-          diagnostics.push(Object.assign(new vscode.Diagnostic(at, `${file}:${row}: ${message}`), { source: "taskpod --check" }));
+      for (const problem of parseProblems(stderr)) {
+        const severity = problem.severity === "error" ? vscode.DiagnosticSeverity.Error : vscode.DiagnosticSeverity.Warning;
+        const add = (range: vscode.Range, message: string) =>
+          diagnostics.push(Object.assign(new vscode.Diagnostic(range, message, severity), { source: "taskpod --check" }));
+        if (path.resolve(problem.file) !== path.resolve(document.uri.fsPath)) {
+          if (others) add(new vscode.Range(0, 0, 0, 0), `${problem.file}:${problem.line}: ${problem.message}`);
           continue;
         }
-        const r = Number(row) - 1;
-        const c = col ? Number(col) - 1 : 0;
-        const end = document.lineAt(Math.min(r, document.lineCount - 1)).text.length;
-        const diagnostic = new vscode.Diagnostic(new vscode.Range(r, c, r, Math.max(c + 1, end)), message);
-        diagnostic.source = "taskpod --check";
-        diagnostics.push(diagnostic);
+        const row = Math.min(problem.line, document.lineCount) - 1;
+        const text = document.lineAt(row).text;
+        const start = problem.column - 1;
+        // The name it's about, or the rest of the line.
+        const name = quotedName(problem.message);
+        const end = name && text.startsWith(name, start) ? start + name.length : text.length;
+        add(new vscode.Range(row, start, row, Math.max(start + 1, end)), problem.message);
       }
       resolve(diagnostics);
     });

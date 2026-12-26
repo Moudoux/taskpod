@@ -19,7 +19,8 @@ Language support for [taskpod](https://github.com/Moudoux/taskpod) `.task` files
   isn't flagged as unknown
 - A **file icon** for `.task` files in the explorer and tabs
 - **Diagnostics** while typing (unknown tasks, templates and variables, missing
-  files, secrets missing from the `secrets` files) and from `taskpod --check` when saving
+  files, secrets missing from the `secrets` files) and from `taskpod --check` when saving,
+  which also warns about unused names and paths two tasks write
 - **Run, Dry run and Diff** above each task, and in the editor title bar for the file
 - **Live checks**: whether this system matches each task (✓ up to date,
   ~ would change, ⊘ skipped, ✗ failed, ? not checked), above the task and in the

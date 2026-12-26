@@ -9,11 +9,22 @@ whose files are checked for unknown and unused names before an apply.
 
 ## Status (2026-12-26)
 
-Nothing here is built. taskpod is at 0.24.3 (c64484d), clean apart from this file.
+- **Part 1 is built**, not committed, as 0.25.0: `src/check.rs`, `src/diag.rs`, error recovery in the
+  parser, `{{ env.NAME }}` instead of the environment fallback, and the extension. All five main files of
+  system-config pass it without errors or warnings.
+- **Part 2 is built** in the same version, also not committed: `in "dir" { }`, `from "files/"` for `file` and
+  `directory`, and variables in `mode` and `owner`. Alex approved the syntax, including the new meaning of a
+  trailing slash on a `directory` source.
+- **Part 3** isn't started. It waits for the new version to be installed.
 
-system-config has uncommitted fixes in `arch/apps.task`, `arch/dev.task` and
-`debian/common.task` (systemd reloads, see "Unit files" below). Check with
-`git status` whether they've been committed since, and don't undo them.
+system-config's systemd reload fixes are committed (99c5ace).
+
+Decided for `--check`:
+
+- "Unused" only covers files in the main file's directory or below, and never `vars` or `env` files.
+- A skipped `include ... if` is read in another pass, one at a time.
+- A missing `from` outside the task file's directory (`~`, absolute) is a warning, since a task may make it.
+- `pi/files/home/image-deploy/images.task` can't be checked in the repo: its `versions.yaml` is only on the Pi.
 
 ## What was measured
 

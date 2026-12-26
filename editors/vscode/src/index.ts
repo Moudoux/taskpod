@@ -91,6 +91,26 @@ interface Frame {
   ownerKind?: "task" | "template";
   task?: TaskDef;
   template?: TemplateDef;
+  /** Where its relative paths start, if an `in` or `workdir` around it says. */
+  dir?: string;
+}
+
+/** A path as written, from `dir` when it's relative; undefined if that isn't known here. */
+function joinPath(dir: string | undefined, path: string): string | undefined {
+  const written = path.replace(/^\{\{\s*home\s*\}\}/, "~");
+  if (/^[/~]/.test(written)) return written;
+  return dir === undefined || written.startsWith("{{") ? undefined : `${dir.replace(/\/+$/, "")}/${written}`;
+}
+
+/** The file a `from "files/"` step copies: the step's own path under it, `~` as `home`. */
+export function mirroredSource(source: string, target: string | undefined): string {
+  if (!source.endsWith("/") || target === undefined) return source;
+  const parts: string[] = [];
+  for (const part of target.replace(/^~(?=\/|$)/, "/home").split("/")) {
+    if (part === "..") parts.pop();
+    else if (part && part !== ".") parts.push(part);
+  }
+  return source + parts.join("/");
 }
 
 /** Whether a line goes on on the next one: it ends with a `\\`, not an escaped one. */
@@ -202,9 +222,9 @@ export function parse(text: string): Index {
   // The `{` of a statement that started on an earlier line.
   const openLate = () => {
     if (!stack.length || !statement) return;
-    const block = ["if", "unless", "ask", "changed", "setting"].includes(statement);
+    const block = ["if", "unless", "ask", "changed", "setting", "in"].includes(statement);
     if (!block && statement !== "lines" && KEYWORDS[statement]) return;
-    stack.push({ kind: block ? "block" : "args", owner: top()?.owner, ownerKind: top()?.ownerKind });
+    stack.push({ kind: block ? "block" : "args", owner: top()?.owner, ownerKind: top()?.ownerKind, dir: top()?.dir });
   };
   const info = (context: Context): LineInfo => ({ context, owner: top()?.owner, ownerKind: top()?.ownerKind });
   const varRefs = (line: string, number: number) => {
@@ -392,20 +412,29 @@ export function parse(text: string): Index {
         if (/^\s*\{\s*$/.test(rest)) shellDepth = 1;
         return;
       case "setting":
-        if (stack.length && /\{\s*$/.test(rest)) stack.push({ kind: "block", owner: frame?.owner, ownerKind: frame?.ownerKind });
+        if (stack.length && /\{\s*$/.test(rest)) stack.push({ kind: "block", owner: frame?.owner, ownerKind: frame?.ownerKind, dir: frame?.dir });
         return;
+      case "in":
+      case "workdir": {
+        const dir = strings(line)[0];
+        if (!frame || !dir) return;
+        const inside = joinPath(frame.dir, dir.value);
+        if (keyword === "workdir") frame.dir = inside;
+        else if (/\{\s*$/.test(rest)) stack.push({ kind: "block", owner: frame.owner, ownerKind: frame.ownerKind, dir: inside });
+        return;
+      }
       case "changed":
         // `changed run <command>`, or `changed run {` with a shell block.
         if (/^\s+run\b/.test(rest)) {
           if (/^\s+run\s*\{\s*$/.test(rest)) shellDepth = 1;
           return;
         }
-        if (stack.length && /\{\s*$/.test(rest)) stack.push({ kind: "block", owner: frame?.owner, ownerKind: frame?.ownerKind });
+        if (stack.length && /\{\s*$/.test(rest)) stack.push({ kind: "block", owner: frame?.owner, ownerKind: frame?.ownerKind, dir: frame?.dir });
         return;
       case "if":
       case "unless":
       case "ask":
-        if (stack.length && /\{\s*$/.test(rest)) stack.push({ kind: "block", owner: frame?.owner, ownerKind: frame?.ownerKind });
+        if (stack.length && /\{\s*$/.test(rest)) stack.push({ kind: "block", owner: frame?.owner, ownerKind: frame?.ownerKind, dir: frame?.dir });
         return;
       case "file":
       case "directory":
@@ -413,7 +442,7 @@ export function parse(text: string): Index {
       case "lines": {
         const found = strings(line);
         if (found[0]) index.paths.push({ path: found[0].value, kind: "target", line: number, start: found[0].start, end: found[0].end });
-        if (keyword === "lines" && stack.length && /\{\s*$/.test(rest)) stack.push({ kind: "args", owner: frame?.owner, ownerKind: frame?.ownerKind });
+        if (keyword === "lines" && stack.length && /\{\s*$/.test(rest)) stack.push({ kind: "args", owner: frame?.owner, ownerKind: frame?.ownerKind, dir: frame?.dir });
         const base = keyword.startsWith("line") && line.match(/\bbase\s+("[^"]*"|'[^']*')/);
         if (base) {
           const start = base.index! + base[0].indexOf(base[1]) + 1;
@@ -422,7 +451,9 @@ export function parse(text: string): Index {
         const from = line.match(/\bfrom\s+("[^"]*"|'[^']*')/);
         if (from) {
           const start = from.index! + from[0].indexOf(from[1]) + 1;
-          index.paths.push({ path: from[1].slice(1, -1), kind: "from", line: number, start, end: start + from[1].length - 2 });
+          const source = from[1].slice(1, -1);
+          const path = found[0] ? mirroredSource(source, joinPath(frame?.dir, found[0].value)) : source;
+          index.paths.push({ path, kind: "from", line: number, start, end: start + from[1].length - 2 });
         }
         return;
       }
@@ -431,7 +462,7 @@ export function parse(text: string): Index {
           const start = line.indexOf(keyword);
           index.refs.push({ name: keyword, kind: "template", line: number, start, end: start + keyword.length });
           // `name words {`: a call for each line inside.
-          if (/(^|\s)\{$/.test(rest.trim()) || rest.trim() === "{") stack.push({ kind: "args", owner: frame?.owner, ownerKind: frame?.ownerKind });
+          if (/(^|\s)\{$/.test(rest.trim()) || rest.trim() === "{") stack.push({ kind: "args", owner: frame?.owner, ownerKind: frame?.ownerKind, dir: frame?.dir });
         }
     }
   });

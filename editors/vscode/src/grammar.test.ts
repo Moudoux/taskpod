@@ -307,3 +307,16 @@ test("highlights call blocks and lines blocks", async () => {
   expect(scopeOf(tokens, "match")).toContain("entity.other.attribute-name");
   expect(scopeOf(tokens, " true")).toContain("meta.embedded.line.shell");
 });
+
+test("highlights in blocks, and variables in modes and owners", async () => {
+  const tokens = (await tokenizer())(`task t {
+    in "~/app" {
+        file "k" sudo owner {{ user }}:app mode {{ bits }} from "files/"
+    }
+}`);
+  expect(scopeOf(tokens, "in")).toContain("keyword.other.directive");
+  expect(scopeOf(tokens, "owner")).toContain("entity.other.attribute-name");
+  expect(scopeOf(tokens, "mode")).toContain("entity.other.attribute-name");
+  expect(scopeOf(tokens, "from")).toContain("entity.other.attribute-name");
+  expect(tokens.some(([, s]) => s.includes("entity.name.function.call"))).toBe(false);
+});
